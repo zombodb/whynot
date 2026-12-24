@@ -1,0 +1,12 @@
+aorta = "0.1.0"
+
+[extension]
+version = "0.1.0"
+comment = "Says why a row is not in the result of a query"
+schema = "whynot"
+relocatable = false
+
+[postgres]
+# To add a major, such as 17: aorta init 17, then put 17 in this list.
+versions = [15, 18, 19]
+default = 18

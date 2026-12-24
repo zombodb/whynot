@@ -1,0 +1,508 @@
+/// Says why a row is not in the result of a query.
+///
+/// The conditions of the query are added one at a time, and after each the question is whether the row can still be reached.
+/// One that makes that impossible is lost, and is left out from then on. So if the row is in the result, nothing is lost, and if it is not, something is.
+namespace whynot
+
+/// What became of the row at a condition.
+@pg.enum
+@derive(Copy, Eq, Show) pub enum Verdict { Found, Absent, Kept, Lost, Unknown }
+
+/// Why a row is not in the result of a query. `which` says which row, as a condition in the names of the query: `o.id = 42`.
+@pg.fn(name: "row", returns_table: "step, condition, verdict, because", stable)
+pub fn why_not(cx: aorta.Context, query: view str, which: view str, row: (i32, str, Verdict, str) -> () fails E) needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error, E } {
+    let found = cx.enter() { explain(cx, query, which)? }?
+    let n: i32 = 0
+    for f in found { n += 1; row(n, f.condition.clone(), f.verdict, f.because.clone())? }
+}
+
+
+struct Finding { condition: str, verdict: Verdict, because: str }
+
+/// A condition, or an outer join, which adds the tables in `fills` and never loses a row.
+struct Step { node: std.ffi.MutPtr<pgsys.Node>, rels: Vec<i32>, fills: Vec<i32>, join: i32, done: bool }
+
+/// The parts of FROM and WHERE. `leaves` are the tables that inner joins connect.
+struct Shape { steps: Vec<Step>, leaves: Vec<i32> }
+
+fn explain(cx: aorta.Context, query: view str, which: view str) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let source: std.ffi.MutPtr<u8> = cx.c_string(query)?.raw()
+    let raw = the_select(source)?
+    let base = analyzed(raw, source)?
+    refuse(base)?
+    // The same query with `which` as its WHERE: so Postgres resolves the names in it, to the same tables.
+    let other: std.ffi.MutPtr<pgsys.RawStmt> = copy(raw)?
+    let text: std.ffi.MutPtr<u8> = cx.c_string("select where ($which)")?.raw()
+    let only: std.ffi.MutPtr<pgsys.SelectStmt> = std.ffi.MutPtr.from_raw(the_select(text)?.read().stmt.raw())
+    pgsys.SelectStmt.whereClause(std.ffi.MutPtr.from_raw<pgsys.SelectStmt>(other.read().stmt.raw())).write(only.read().whereClause)
+    let wanted = analyzed(other, source)?.read().jointree.read().quals
+    if pgsys.contain_subplans(wanted)? || pgsys.contain_volatile_functions(wanted)? { fail unsupported("a subquery or a volatile function in the condition for the row") }
+
+    let shape = Shape { steps: [], leaves: [] }
+    let jointree = base.read().jointree
+    for item in items(jointree.read().fromlist)? { take_apart(item, base, mut shape)? }
+    lift(jointree.read().quals, base, mut shape)?
+    let words = names(cx, base)?
+
+    // The tables that the row is in, and what an outer join among them needs.
+    let have = rels(wanted, base)?
+    if have.is_empty() { fail aorta.Error.new(pgsys.ERRCODE_INVALID_PARAMETER_VALUE, "the condition for the row names no table of the query") }
+    let more = true
+    while more {
+        more = false
+        for s in shape.steps {
+            if s.join != 0 && any_in(s.fills, have) && !(all_in(s.fills, have) && all_in(s.rels, have)) { add(mut have, s.fills); add(mut have, s.rels); more = true }
+        }
+    }
+    let kept: Vec<std.ffi.MutPtr<pgsys.Node>> = [wanted]
+    let out: Vec<Finding> = []
+    let wanted_text = words.of(wanted)?
+    if first(cx, built(base, have, kept, [])?, source)? is .None {
+        out.push(Finding { condition: wanted_text, verdict: .Absent, because: "there is no such row" })
+        return out
+    }
+    out.push(Finding { condition: wanted_text, verdict: .Found, because: "" })
+
+    // Tables of which no row fits. What is said of them can neither hold nor fail.
+    let gone: Vec<i32> = []
+    // The places in `out` that the last query gives reasons for.
+    let open: Vec<(u64, u64)> = []
+    loop {
+        match next(shape, have, gone) {
+            .Some(i) => {
+                shape.steps[i].done = true
+                let s = shape.steps[i]
+                let text = if s.node.is_null() { "true" } else { words.of(s.node)? }
+                if any_in(s.rels, gone) {
+                    add(mut gone, s.fills)
+                    out.push(Finding { condition: text, verdict: .Unknown, because: "a table in it has no row that fits, see above" })
+                    continue
+                }
+                if s.join != 0 {
+                    add(mut have, s.fills)
+                    open.push((out.len(), i))
+                    out.push(Finding { condition: text, verdict: .Kept, because: "" })
+                    continue
+                }
+                let with = have.clone()
+                add(mut with, s.rels)
+                let all = kept.clone()
+                all.push(s.node)
+                open.push((out.len(), i))
+                if first(cx, built(base, with, all, [])?, source)? is .Some(_) {
+                    have = with
+                    kept = all
+                    out.push(Finding { condition: text, verdict: .Kept, because: "" })
+                } else {
+                    for r in s.rels { if !have.contains(r) { gone.push(r) } }
+                    out.push(Finding { condition: text, verdict: .Lost, because: "" })
+                }
+            }
+            .None => {
+                // A table that no condition connects to the others. It matters only if it is empty.
+                let left: Option<i32> = .None
+                for l in shape.leaves { if left is .None && !have.contains(l) && !gone.contains(l) { left = .Some(l) } }
+                let .Some(l) = left else { break }
+                let with = have.clone()
+                with.push(l)
+                if first(cx, built(base, with, kept, [])?, source)? is .Some(_) { have = with } else {
+                    gone.push(l)
+                    out.push(Finding { condition: words.table(l)?, verdict: .Lost, because: "it has no rows, so joining it leaves none" })
+                }
+            }
+        }
+    }
+
+    // One row that all of `kept` hold for. What it has says why the others do not.
+    let targets: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let reads: Vec<(u64, Vec<(u64, str)>, Option<u64>)> = []
+    for (at, i) in open {
+        let s = shape.steps[i]
+        let value: Option<u64> = .None
+        let vars: Vec<(u64, str)> = []
+        if s.join != 0 {
+            match matched(base, s)? { .Some(v) => { value = .Some(targets.len()); targets.push(v) }, .None => {} }
+        } else if all_in(s.rels, have) { value = .Some(targets.len()); targets.push(s.node) }
+        // Below an outer join its own condition sees columns that are not NULL yet, so they cannot be read from above.
+        if s.join == 0 {
+            for v in items(pgsys.pull_var_clause(s.node, 0)?)? {
+                let text = words.of(v)?
+                if !all_in(rels(v, base)?, have) || named(vars, text) { continue }
+                vars.push((targets.len(), text))
+                targets.push(v)
+            }
+        }
+        reads.push((at, vars, value))
+    }
+    let .Some(row) = first(cx, built(base, have, kept, targets)?, source)? else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row was there and is not any more") }
+    for n in 0..reads.len() {
+        let (at, vars, value) = reads[n]
+        let is: Vec<str> = []
+        for (t, name) in vars { is.push(match row[t] { .Some(x) => "$name is $x", .None => "$name is NULL" }) }
+        let facts = std.text.join(is, ", ")
+        let s = shape.steps[open[n].1]
+        out[at].because = if s.join != 0 {
+            match value { .Some(v) => if row[v] is .Some(_) { "a row fits" } else { "no row fits, so its columns are NULL" }, .None => "an outer join loses no row" }
+        } else if out[at].verdict == .Kept { facts } else {
+            match value { .Some(v) => if row[v] is .Some(_) { facts } else { "it is NULL, which is not true: $facts" }, .None => "no row fits: $facts" }
+        }
+    }
+    out
+}
+
+// ---- the query
+
+fn unsupported(what: view str) -> aorta.Error { aorta.Error.new(pgsys.ERRCODE_FEATURE_NOT_SUPPORTED, "whynot cannot explain $what yet") }
+
+/// The one SELECT of a text.
+fn the_select(source: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let all = pgsys.pg_parse_query(source)?
+    if all.is_null() || all.read().length != 1 { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
+    let one: std.ffi.MutPtr<pgsys.RawStmt> = std.ffi.MutPtr.from_raw(pgsys.list_nth(all, 0)?.raw())
+    if one.read().stmt.read().r#type != pgsys.T_SelectStmt { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
+    if std.ffi.MutPtr.from_raw<pgsys.SelectStmt>(one.read().stmt.raw()).read().op != pgsys.SETOP_NONE { fail unsupported("UNION, INTERSECT and EXCEPT") }
+    one
+}
+
+/// Postgres writes into the tree that it analyzes, so it gets a copy.
+fn analyzed(raw: std.ffi.MutPtr<pgsys.RawStmt>, source: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    pgsys.parse_analyze_fixedparams(copy(raw)?, source, std.ffi.MutPtr.null(), 0, std.ffi.MutPtr.null())?
+}
+
+fn copy<T>(x: std.ffi.MutPtr<T>) -> std.ffi.MutPtr<T> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    std.ffi.MutPtr.from_raw(pgsys.copyObjectImpl(std.ffi.MutPtr.from_raw(x.raw()))?.raw())
+}
+
+/// What could lose a row in another way than by a condition.
+fn refuse(q: std.ffi.MutPtr<pgsys.Query>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let r = q.read()
+    if r.commandType != pgsys.CMD_SELECT || !r.utilityStmt.is_null() || r.hasModifyingCTE { fail unsupported("a query that writes") }
+    if r.hasAggs || !r.groupClause.is_null() || !r.groupingSets.is_null() || !r.havingQual.is_null() { fail unsupported("GROUP BY and aggregates") }
+    if !r.limitCount.is_null() || !r.limitOffset.is_null() { fail unsupported("LIMIT and OFFSET") }
+    if r.hasDistinctOn { fail unsupported("DISTINCT ON") }
+    if r.hasTargetSRFs { fail unsupported("a function that returns a set, in the select list") }
+    if !r.rowMarks.is_null() { fail unsupported("FOR UPDATE") }
+    if pgsys.contain_volatile_functions(std.ffi.MutPtr.from_raw(q.raw()))? { fail unsupported("a volatile function, which can give another answer each time,") }
+    for t in items(r.rtable)? {
+        let t = std.ffi.MutPtr.from_raw<pgsys.RangeTblEntry>(t.raw()).read()
+        if t.lateral { fail unsupported("LATERAL") }
+        if !t.tablesample.is_null() { fail unsupported("TABLESAMPLE") }
+    }
+}
+
+fn items(l: std.ffi.MutPtr<pgsys.List>) -> Vec<std.ffi.MutPtr<pgsys.Node>> needs { pgsys.Raw } fails { aorta.Error } {
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    if l.is_null() { return all }
+    for i in 0..l.read().length { all.push(std.ffi.MutPtr.from_raw(pgsys.list_nth(l, i)?.raw())) }
+    all
+}
+fn listed(all: [std.ffi.MutPtr<pgsys.Node>]) -> std.ffi.MutPtr<pgsys.List> needs { pgsys.Raw } fails { aorta.Error } {
+    let l: std.ffi.MutPtr<pgsys.List> = std.ffi.MutPtr.null()
+    for x in all { l = pgsys.lappend(l, std.ffi.MutPtr.from_raw(x.raw()))? }
+    l
+}
+
+// ---- its parts
+
+/// Inner joins lose their conditions, which become steps. An outer join stays, with its condition. Only the side whose rows it keeps is looked into.
+fn take_apart(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, mut shape: Shape) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if n.read().r#type == pgsys.T_RangeTblRef { shape.leaves.push(table_of(n)); return }
+    let at: std.ffi.MutPtr<pgsys.JoinExpr> = std.ffi.MutPtr.from_raw(n.raw())
+    let j = at.read()
+    if j.jointype == pgsys.JOIN_INNER {
+        take_apart(j.larg, q, mut shape)?
+        take_apart(j.rarg, q, mut shape)?
+        lift(j.quals, q, mut shape)?
+        pgsys.JoinExpr.quals(at).write(std.ffi.MutPtr.null())
+        return
+    }
+    if j.jointype != pgsys.JOIN_LEFT && j.jointype != pgsys.JOIN_RIGHT { fail unsupported("FULL JOIN") }
+    let (keeps, fills) = if j.jointype == pgsys.JOIN_LEFT { (j.larg, j.rarg) } else { (j.rarg, j.larg) }
+    take_apart(keeps, q, mut shape)?
+    let filled = tables(fills)
+    let needed: Vec<i32> = []
+    if !j.quals.is_null() { for r in rels(j.quals, q)? { if !filled.contains(r) { needed.push(r) } } }
+    if needed.is_empty() { needed.push(tables(keeps)[0]) }
+    shape.steps.push(Step { node: j.quals, rels: needed, fills: filled, join: j.rtindex, done: false })
+}
+fn lift(quals: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, mut shape: Shape) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if quals.is_null() { return }
+    for c in items(pgsys.make_ands_implicit(std.ffi.MutPtr.from_raw(quals.raw()))?)? {
+        shape.steps.push(Step { node: c, rels: rels(c, q)?, fills: [], join: 0, done: false })
+    }
+}
+fn table_of(n: std.ffi.MutPtr<pgsys.Node>) -> i32 needs { pgsys.Raw } { std.ffi.MutPtr.from_raw<pgsys.RangeTblRef>(n.raw()).read().rtindex }
+fn tables(n: std.ffi.MutPtr<pgsys.Node>) -> Vec<i32> needs { pgsys.Raw } {
+    if n.read().r#type == pgsys.T_RangeTblRef { return [table_of(n)] }
+    let j = std.ffi.MutPtr.from_raw<pgsys.JoinExpr>(n.raw()).read()
+    let all = tables(j.larg)
+    add(mut all, tables(j.rarg))
+    all
+}
+/// The tables that a condition is about.
+fn rels(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>) -> Vec<i32> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    for v in items(pgsys.pull_var_clause(n, 0)?)? {
+        if is_join(q, std.ffi.MutPtr.from_raw<pgsys.Var>(v.raw()).read().varno)? { fail unsupported("a column of a join with a name of its own, or a merged column of USING,") }
+    }
+    let set = pgsys.pull_varnos(std.ffi.MutPtr.null(), n)?
+    let all: Vec<i32> = []
+    let at = pgsys.bms_next_member(set, -1)?
+    // From 16 on, the outer joins that a column passed are in the set too.
+    while at >= 0 { if !is_join(q, at)? { all.push(at) }; at = pgsys.bms_next_member(set, at)? }
+    all
+}
+fn entry(q: std.ffi.MutPtr<pgsys.Query>, i: i32) -> std.ffi.MutPtr<pgsys.RangeTblEntry> needs { pgsys.Raw } fails { aorta.Error } { std.ffi.MutPtr.from_raw(pgsys.list_nth(q.read().rtable, i - 1)?.raw()) }
+fn is_join(q: std.ffi.MutPtr<pgsys.Query>, i: i32) -> bool needs { pgsys.Raw } fails { aorta.Error } { entry(q, i)?.read().rtekind == pgsys.RTE_JOIN }
+
+fn add(mut to: Vec<i32>, more: [i32]) { for x in more { if !to.contains(x) { to.push(x) } } }
+fn has(xs: [i32], y: i32) -> bool { for x in xs { if x == y { return true } }; false }
+fn named(xs: [(u64, str)], y: view str) -> bool { for x in xs { if x.1 == y { return true } }; false }
+fn all_in(xs: [i32], of: [i32]) -> bool { for x in xs { if !has(of, x) { return false } }; true }
+fn any_in(xs: [i32], of: [i32]) -> bool { for x in xs { if has(of, x) { return true } }; false }
+
+/// What to look at next: first what needs no other table, then what connects one. A table that an outer join adds waits for the join.
+fn next(shape: Shape, have: [i32], gone: [i32]) -> Option<u64> {
+    let known: Vec<i32> = []
+    add(mut known, have)
+    add(mut known, gone)
+    let waits: Vec<i32> = []
+    for s in shape.steps { if !s.done { add(mut waits, s.fills) } }
+    for i in 0..shape.steps.len() { let s = shape.steps[i]; if !s.done && all_in(s.rels, known) { return .Some(i) } }
+    for i in 0..shape.steps.len() { let s = shape.steps[i];
+        if s.done || s.join != 0 || !any_in(s.rels, known) { continue }
+        let ready = true
+        for r in s.rels { if waits.contains(r) && !known.contains(r) { ready = false } }
+        if ready { return .Some(i) }
+    }
+    .None
+}
+
+// ---- asking
+
+/// The query with only these tables and conditions, which gives `targets`.
+fn built(base: std.ffi.MutPtr<pgsys.Query>, have: [i32], conditions: [std.ffi.MutPtr<pgsys.Node>], targets: [std.ffi.MutPtr<pgsys.Node>]) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let q = copy(base)?
+    let from: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for item in items(q.read().jointree.read().fromlist)? { match pruned(item, q, have)? { .Some(n) => from.push(n), .None => {} } }
+    pgsys.FromExpr.fromlist(q.read().jointree).write(listed(from)?)
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for c in conditions { all.push(copy(c)?) }
+    pgsys.FromExpr.quals(q.read().jointree).write(std.ffi.MutPtr.from_raw(pgsys.make_ands_explicit(listed(all)?)?.raw()))
+    let list: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for t in targets { list.push(std.ffi.MutPtr.from_raw(pgsys.makeTargetEntry(std.ffi.MutPtr.from_raw(copy(t)?.raw()), (list.len() + 1).to_i16(), std.ffi.MutPtr.null(), false)?.raw())) }
+    pgsys.Query.targetList(q).write(listed(list)?)
+    pgsys.Query.sortClause(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.distinctClause(q).write(std.ffi.MutPtr.null())
+    q
+}
+fn pruned(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, have: [i32]) -> Option<std.ffi.MutPtr<pgsys.Node>> needs { pgsys.Raw } fails { aorta.Error } {
+    if n.read().r#type == pgsys.T_RangeTblRef { return if has(have, table_of(n)) { .Some(n) } else { .None } }
+    let at: std.ffi.MutPtr<pgsys.JoinExpr> = std.ffi.MutPtr.from_raw(n.raw())
+    let j = at.read()
+    if j.jointype == pgsys.JOIN_LEFT && any_in(tables(j.rarg), have) {
+        if pruned(j.larg, q, have)? is .Some(l) { pgsys.JoinExpr.larg(at).write(l) }
+        return .Some(n)
+    }
+    if j.jointype == pgsys.JOIN_RIGHT && any_in(tables(j.larg), have) {
+        if pruned(j.rarg, q, have)? is .Some(r) { pgsys.JoinExpr.rarg(at).write(r) }
+        return .Some(n)
+    }
+    let (l, r) = (pruned(j.larg, q, have)?, pruned(j.rarg, q, have)?)
+    if l is .Some(a) && r is .Some(b) {
+        pgsys.JoinExpr.larg(at).write(a)
+        pgsys.JoinExpr.rarg(at).write(b)
+        return .Some(n)
+    }
+    // The planner looks for every outer join that the list of tables has.
+    pgsys.RangeTblEntry.jointype(entry(q, j.rtindex)?).write(pgsys.JOIN_INNER)
+    if l is .Some(_) { l } else { r }
+}
+
+/// The first row of a query, as text. It sees what the statement that called us sees.
+fn first(cx: aorta.Context, q: std.ffi.MutPtr<pgsys.Query>, source: std.ffi.MutPtr<u8>) -> Option<Vec<Option<str>>> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    pgsys.Query.limitCount(q).write(std.ffi.MutPtr.from_raw(pgsys.makeConst(pgsys.Oid { v: 20 }, -1, pgsys.Oid { v: 0 }, 8, pgsys.Int64GetDatum(1), false, true)?.raw()))
+    let rewritten: std.ffi.MutPtr<pgsys.Query> = std.ffi.MutPtr.from_raw(pgsys.list_nth(pgsys.pg_rewrite_query(q)?, 0)?.raw())
+    let plan = planned(rewritten, source)?
+    let store = pgsys.tuplestore_begin_heap(false, false, 1024)?
+    let dest = pgsys.CreateTuplestoreDestReceiver()?
+    pgsys.SetTuplestoreDestReceiverParams(dest, store, cx.raw(), false, std.ffi.MutPtr.null(), std.ffi.MutPtr.null())?
+    let run = pgsys.CreateQueryDesc(plan, source, pgsys.GetActiveSnapshot()?, std.ffi.MutPtr.null(), dest, std.ffi.MutPtr.null(), std.ffi.MutPtr.null(), 0)?
+    pgsys.ExecutorStart(run, 0)?
+    execute(run)?
+    let slot = pgsys.MakeSingleTupleTableSlot(run.read().tupDesc, pgsys.Globals.TTSOpsMinimalTuple())?
+    let out: Option<Vec<Option<str>>> = .None
+    if pgsys.tuplestore_gettupleslot(store, true, false, slot)? {
+        pgsys.slot_getallattrs(slot)?
+        let s = slot.read()
+        let row: Vec<Option<str>> = []
+        for t in items(q.read().targetList)? {
+            let i = row.len()
+            let typ = pgsys.exprType(std.ffi.MutPtr.from_raw(std.ffi.MutPtr.from_raw<pgsys.TargetEntry>(t.raw()).read().expr.raw()))?
+            let d: Option<pgsys.Datum> = if s.tts_isnull.read_at(i) { .None } else { .Some(s.tts_values.read_at(i)) }
+            row.push(aorta.Any.from_datum(cx, typ, d).text(cx)?.map { move x => x.to_owned() })
+        }
+        out = .Some(row)
+    }
+    pgsys.ExecDropSingleTupleTableSlot(slot)?
+    pgsys.ExecutorFinish(run)?
+    pgsys.ExecutorEnd(run)?
+    pgsys.FreeQueryDesc(run)?
+    pgsys.tuplestore_end(store)?
+    out
+}
+@pg.only(max: 18)
+fn planned(q: std.ffi.MutPtr<pgsys.Query>, source: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<pgsys.PlannedStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.pg_plan_query(q, source, 0, std.ffi.MutPtr.null())? }
+@pg.only(min: 19)
+fn planned(q: std.ffi.MutPtr<pgsys.Query>, source: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<pgsys.PlannedStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.pg_plan_query(q, source, 0, std.ffi.MutPtr.null(), std.ffi.MutPtr.null())? }
+@pg.only(max: 17)
+fn execute(run: std.ffi.MutPtr<pgsys.QueryDesc>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.ExecutorRun(run, pgsys.ForwardScanDirection, 0, true)? }
+@pg.only(min: 18)
+fn execute(run: std.ffi.MutPtr<pgsys.QueryDesc>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.ExecutorRun(run, pgsys.ForwardScanDirection, 0)? }
+
+/// `tableoid` of a table that an outer join adds: NULL if no row fits. A view has none, and then nobody says it.
+fn matched(q: std.ffi.MutPtr<pgsys.Query>, s: Step) -> Option<std.ffi.MutPtr<pgsys.Node>> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if s.fills.len() != 1 { return .None }
+    let t = entry(q, s.fills[0])?.read()
+    if t.rtekind != pgsys.RTE_RELATION || t.relkind == 118 { return .None }     // 'v'
+    let v = pgsys.makeVar(s.fills[0], -6, pgsys.Oid { v: 26 }, -1, pgsys.Oid { v: 0 }, 0)?      // TableOidAttributeNumber, oid
+    nulled_by(v, s.join)?
+    .Some(std.ffi.MutPtr.from_raw(v.raw()))
+}
+@pg.only(max: 15)
+fn nulled_by(v: std.ffi.MutPtr<pgsys.Var>, join: i32) needs { pgsys.Raw } fails { aorta.Error } { }
+@pg.only(min: 16)
+fn nulled_by(v: std.ffi.MutPtr<pgsys.Var>, join: i32) needs { pgsys.Raw } fails { aorta.Error } { pgsys.Var.varnullingrels(v).write(pgsys.bms_make_singleton(join)?) }
+
+// ---- in words
+
+struct Words { context: std.ffi.MutPtr<pgsys.List>, names: std.ffi.MutPtr<pgsys.List> }
+
+fn names(cx: aorta.Context, q: std.ffi.MutPtr<pgsys.Query>) -> Words needs { pgapi.Transaction, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let all: std.ffi.MutPtr<pgsys.Bitmapset> = std.ffi.MutPtr.null()
+    for i in 1..=q.read().rtable.read().length { all = pgsys.bms_add_member(all, i)? }
+    let names = pgsys.select_rtable_names_for_explain(q.read().rtable, all)?
+    let plan: std.ffi.MutPtr<pgsys.PlannedStmt> = cx.zeroed()?
+    pgsys.PlannedStmt.r#type(plan).write(pgsys.T_PlannedStmt)
+    pgsys.PlannedStmt.rtable(plan).write(q.read().rtable)
+    Words { context: pgsys.deparse_context_for_plan_tree(plan, names)?, names }
+}
+fn Words.of(w: Words, n: std.ffi.MutPtr<pgsys.Node>) -> str needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let s = aorta.c_text(pgsys.deparse_expression(n, w.context, true, false)?.raw())
+    if s.starts_with("(") && s.ends_with(")") && n.read().r#type == pgsys.T_OpExpr { s[1..s.len() - 1].clone() } else { s }
+}
+fn Words.table(w: Words, i: i32) -> str needs { pgsys.Raw } fails { aorta.Error } {
+    aorta.c_text(pgsys.list_nth(w.names, i - 1)?.raw())
+}
+
+// ---- tests
+
+/// Small tables with many NULLs, orphans and duplicates.
+fn tables_to_ask() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("""
+        select setseed(0.42);
+        create table o (id int primary key, c_id int, n int);
+        create table c (id int, region text, boss int);
+        create table r (id int, o_id int, status text);
+        create table nothing (id int);
+        insert into o select i, nullif((random() * 9)::int, 0), nullif((random() * 5)::int, 0) from generate_series(1, 60) i;
+        insert into c select nullif((random() * 7)::int, 0), (array['EU', 'US', null])[1 + (random() * 2)::int], nullif((random() * 7)::int, 0) from generate_series(1, 9) i;
+        insert into r select i, (random() * 70)::int, (array['open', 'done', null])[1 + (random() * 2)::int] from generate_series(1, 50) i;
+        create view eu as select * from c where region = 'EU';
+        """)?
+}
+
+/// Something is lost if, and only if, Postgres leaves the row out.
+@pg.test pub fn it_agrees_with_postgres() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "from o where n > 2",
+        "from o where n > 2 or n is null",
+        "from o where not (n > 2) and c_id <> 3",
+        "from o join c on c.id = o.c_id",
+        "from o join c on c.id = o.c_id and c.region = 'EU' where o.n > 1",
+        "from o, c where c.id = o.c_id and c.region <> 'US'",
+        "from c join o on c.id = o.c_id where c.region = 'EU'",
+        "from o join c on c.id = o.c_id join c b on b.id = c.boss where b.region = 'EU'",
+        "from c b join c on b.id = c.boss join o on c.id = o.c_id where b.region = 'EU'",
+        "from o left join r on r.o_id = o.id where r.status <> 'done'",
+        "from o left join r on r.o_id = o.id where r.id is null",
+        "from o left join r on r.o_id = o.id and r.status = 'done' where r.id is null and o.n > 1",
+        "from r right join o on r.o_id = o.id where r.status is distinct from 'done'",
+        "from o join c on c.id = o.c_id left join r on r.o_id = o.id where c.region = 'EU' and r.status <> 'done'",
+        "from o left join r on r.o_id = o.id join c on c.id = o.c_id where c.region = 'EU' or r.status = 'open'",
+        "from o left join r on r.o_id = o.id join c on c.id = r.id",
+        "from o left join c on c.id = o.c_id left join c b on b.id = c.boss where b.region = 'EU'",
+        "from o left join (r join c on c.id = r.id) on r.o_id = o.id where c.region is null",
+        "from o join c on c.id = o.c_id left join r on r.o_id = o.id and r.id > c.id where r.id is not null",
+        "from o left join r on true where r.id = o.id",
+        "from o cross join c where c.id > o.n",
+        "from o cross join nothing",
+        "from o left join nothing on nothing.id = o.id where o.n = 3",
+        "from o where o.id not in (select o_id from r)",
+        "from o where o.c_id not in (select id from c)",
+        "from o where exists (select from r where r.o_id = o.id and r.status = 'open') and o.n < 4",
+        "from o join eu on eu.id = o.c_id",
+        "from o left join eu on eu.id = o.c_id where eu.region is null",
+        "from o join (select id from c where region = 'EU' group by id having count(*) > 1) x on x.id = o.c_id",
+        "from o join c on c.id = o.c_id and c.boss = o.n",
+        "from o join c on c.id + c.boss = o.c_id + o.n where c.region = 'US'",
+        "from o where false",
+        "from o join c on c.id = o.c_id where o.n > 1 order by o.n",
+    ] {
+        let sql = if q.ends_with("order by o.n") { "select o.id $q" } else { "select distinct o.id $q" }
+        let got = aorta.testing.Server.rows("""
+            select count(*), count(*) filter (where there), string_agg(id::text, ' ' order by id) filter (where there = lost) from (
+              select o.id, o.id in ($sql) as there,
+                (select bool_or(verdict in ('lost', 'absent')) from whynot.row($$q$$${sql}$$q$$, 'o.id = ' || o.id)) as lost
+              from o) x
+            """)?
+        if got[0][2] != "NULL" { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "$sql: wrong for ${got[0][2]}") }
+        assert got[0][0] == "60"
+    }
+}
+
+fn shop() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("""
+        create table customers (id int primary key, region text);
+        create table orders (id int primary key, customer_id int);
+        create table refunds (id int primary key, order_id int, status text);
+        insert into customers values (7, 'EU'), (8, 'US');
+        insert into orders values (42, 7), (43, 8), (44, 99);
+        insert into refunds values (2, 43, 'done');
+        """)?
+}
+fn told(which: view str) -> str needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.value("""
+        select string_agg(verdict || ': ' || because, E'\\n' order by step) from whynot.row($$$$
+          select o.id from orders o join customers c on c.id = o.customer_id left join refunds r on r.order_id = o.id
+          where c.region = 'EU' and r.status <> 'done' $$$$, '$which')
+        """)?
+}
+@pg.test pub fn it_says_why() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert told("o.id = 42")? == "found: \nkept: no row fits, so its columns are NULL\nlost: it is NULL, which is not true: r.status is NULL\nkept: c.id is 7, o.customer_id is 7\nkept: c.region is EU"
+    assert told("o.id = 43")? == "found: \nkept: a row fits\nlost: r.status is done\nkept: c.id is 8, o.customer_id is 8\nlost: c.region is US"
+    assert told("o.id = 44")? == "found: \nkept: no row fits, so its columns are NULL\nlost: it is NULL, which is not true: r.status is NULL\nlost: no row fits: o.customer_id is 99\nunknown: a table in it has no row that fits, see above"
+    assert told("o.id = 45")? == "absent: there is no such row"
+}
+/// A row that a policy hides looks like one that does not exist.
+@pg.test pub fn a_policy_is_not_given_away() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    aorta.testing.Server.run("""
+        create role clerk; grant select on orders, customers, refunds to clerk; grant usage on schema whynot to clerk;
+        alter table orders enable row level security; create policy mine on orders using (id <> 43);
+        set role clerk
+        """)?
+    assert told("o.id = 43")? == told("o.id = 45")?
+    assert told("o.id = 42")?.starts_with("found")
+}
+@pg.test pub fn what_it_refuses() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    for q in ["select id from orders limit 1", "select count(*) from orders", "select id from orders union select 1", "select id from orders where random() < 2", "select o.id from orders o full join (select 42 as x) r on r.x = o.id", "select id from orders for update"] {
+        assert aorta.testing.Server.error("select * from whynot.row('$q', 'id = 42')")?.sqlstate() == "0A000"
+    }
+    for q in ["delete from orders", "select 1; select 2", ""] {
+        assert aorta.testing.Server.error("select * from whynot.row('$q', 'id = 42')")?.sqlstate() == "42601"
+    }
+    assert aorta.testing.Server.error("select * from whynot.row('select id from orders', 'true')")?.sqlstate() == "22023"
+}
