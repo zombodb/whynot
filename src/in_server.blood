@@ -1,0 +1,390 @@
+/// Tests in a server.
+namespace whynot
+
+/// Small tables with many NULLs, orphans and duplicates.
+fn tables_to_ask() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("""
+        select setseed(0.42);
+        create table o (id int primary key, c_id int, n int);
+        create table c (id int, region text, boss int);
+        create table r (id int, o_id int, status text);
+        create table nothing (id int);
+        insert into o select i, nullif((random() * 9)::int, 0), nullif((random() * 5)::int, 0) from generate_series(1, 60) i;
+        insert into c select nullif((random() * 7)::int, 0), (array['EU', 'US', null])[1 + (random() * 2)::int], nullif((random() * 7)::int, 0) from generate_series(1, 9) i;
+        insert into r select i, (random() * 70)::int, (array['open', 'done', null])[1 + (random() * 2)::int] from generate_series(1, 50) i;
+        create view eu as select * from c where region = 'EU';
+        """)?
+}
+
+/// `sql` gives ids of `o`. For each of the 60 rows, something is lost if, and only if, Postgres leaves the row out.
+fn agrees(sql: view str) needs { aorta.testing.Server } fails { aorta.Error } {
+    let got = aorta.testing.Server.rows("""
+        select count(*), string_agg(id::text, ' ' order by id) filter (where there is distinct from not lost) from (
+          select o.id, coalesce(o.id in ($sql), false) as there,
+            (select bool_or(verdict in ('lost', 'absent')) from whynot.row($$q$$${sql}$$q$$, 'o.id = ' || o.id)) as lost
+          from o) x
+        """)?
+    if got[0][1] != "NULL" { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "$sql: wrong for ${got[0][1]}") }
+    assert got[0][0] == "60"
+}
+
+/// Something is lost if, and only if, Postgres leaves the row out.
+@pg.test pub fn it_agrees_with_postgres() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "from o where n > 2",
+        "from o where n > 2 or n is null",
+        "from o where not (n > 2) and c_id <> 3",
+        "from o join c on c.id = o.c_id",
+        "from o join c on c.id = o.c_id and c.region = 'EU' where o.n > 1",
+        "from o, c where c.id = o.c_id and c.region <> 'US'",
+        "from c join o on c.id = o.c_id where c.region = 'EU'",
+        "from o join c on c.id = o.c_id join c b on b.id = c.boss where b.region = 'EU'",
+        "from c b join c on b.id = c.boss join o on c.id = o.c_id where b.region = 'EU'",
+        "from o left join r on r.o_id = o.id where r.status <> 'done'",
+        "from o left join r on r.o_id = o.id where r.id is null",
+        "from o left join r on r.o_id = o.id and r.status = 'done' where r.id is null and o.n > 1",
+        "from r right join o on r.o_id = o.id where r.status is distinct from 'done'",
+        "from o join c on c.id = o.c_id left join r on r.o_id = o.id where c.region = 'EU' and r.status <> 'done'",
+        "from o left join r on r.o_id = o.id join c on c.id = o.c_id where c.region = 'EU' or r.status = 'open'",
+        "from o left join r on r.o_id = o.id join c on c.id = r.id",
+        "from o left join c on c.id = o.c_id left join c b on b.id = c.boss where b.region = 'EU'",
+        "from o left join (r join c on c.id = r.id) on r.o_id = o.id where c.region is null",
+        "from o join c on c.id = o.c_id left join r on r.o_id = o.id and r.id > c.id where r.id is not null",
+        "from o left join r on true where r.id = o.id",
+        "from o cross join c where c.id > o.n",
+        "from o cross join nothing",
+        "from o left join nothing on nothing.id = o.id where o.n = 3",
+        "from o where o.id not in (select o_id from r)",
+        "from o where o.c_id not in (select id from c)",
+        "from o where exists (select from r where r.o_id = o.id and r.status = 'open') and o.n < 4",
+        "from o join eu on eu.id = o.c_id",
+        "from o left join eu on eu.id = o.c_id where eu.region is null",
+        "from o join (select id from c where region = 'EU' group by id having count(*) > 1) x on x.id = o.c_id",
+        "from o join c on c.id = o.c_id and c.boss = o.n",
+        "from o join c on c.id + c.boss = o.c_id + o.n where c.region = 'US'",
+        "from o where false",
+        "from o join c on c.id = o.c_id where o.n > 1 order by o.n",
+    ] {
+        let sql = if q.ends_with("order by o.n") { "select o.id $q" } else { "select distinct o.id $q" }
+        agrees(sql)?
+    }
+}
+
+fn shop() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("""
+        create table customers (id int primary key, region text);
+        create table orders (id int primary key, customer_id int);
+        create table refunds (id int primary key, order_id int, status text);
+        insert into customers values (7, 'EU'), (8, 'US');
+        insert into orders values (42, 7), (43, 8), (44, 99);
+        insert into refunds values (2, 43, 'done');
+        """)?
+}
+fn told(which: view str) -> str needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.value("""
+        select string_agg(verdict || ': ' || because, E'\\n' order by step) from whynot.row($$$$
+          select o.id from orders o join customers c on c.id = o.customer_id left join refunds r on r.order_id = o.id
+          where c.region = 'EU' and r.status <> 'done' $$$$, '$which')
+        """)?
+}
+@pg.test pub fn it_says_why() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert told("o.id = 42")? == "found: \nkept: no row fits, so its columns are NULL\nlost: it is NULL, which is not true: r.status is NULL\nkept: c.id is 7, o.customer_id is 7\nkept: c.region is EU"
+    assert told("o.id = 43")? == "found: \nkept: a row fits\nlost: r.status is done\nkept: c.id is 8, o.customer_id is 8\nlost: c.region is US"
+    assert told("o.id = 44")? == "found: \nkept: no row fits, so its columns are NULL\nlost: it is NULL, which is not true: r.status is NULL\nlost: no row fits: o.customer_id is 99\nunknown: a table in it has no row that fits, see above"
+    assert told("o.id = 45")? == "absent: there is no such row"
+}
+/// A row that a policy hides looks like one that does not exist.
+@pg.test pub fn a_policy_is_not_given_away() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    aorta.testing.Server.run("""
+        create role clerk; grant select on orders, customers, refunds to clerk; grant usage on schema whynot to clerk;
+        alter table orders enable row level security; create policy mine on orders using (id <> 43);
+        set role clerk
+        """)?
+    assert told("o.id = 43")? == told("o.id = 45")?
+    assert told("o.id = 42")?.starts_with("found")
+}
+@pg.test pub fn what_it_refuses() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    for q in ["with x as (delete from orders returning id) select id from x", "select id from (select random() as id) x"] {
+        assert aorta.testing.Server.error("select * from whynot.row('$q', 'id = 42')")?.sqlstate() == "0A000"
+    }
+    for q in ["delete from orders", "select 1; select 2", ""] {
+        assert aorta.testing.Server.error("select * from whynot.row('$q', 'id = 42')")?.sqlstate() == "42601"
+    }
+    assert aorta.testing.Server.error("select * from whynot.row('select id from orders', 'true')")?.sqlstate() == "22023"
+}
+
+fn lines(move sql: str) -> str needs { aorta.testing.Server } fails { aorta.Error } {
+    let all: Vec<str> = []
+    for r in aorta.testing.Server.rows(sql)? { all.push("${r[0]}") }
+    std.text.join(all, "\n")
+}
+@pg.test(conf: "session_preload_libraries=whynot") pub fn explain_tells() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    let q = "select o.id from orders o join customers c on c.id = o.customer_id where c.region = 'EU'"
+    let got = lines("explain (costs off, whynot 'o.id = 43') $q")?
+    assert got.contains("Seq Scan on orders o")
+    assert got.ends_with("Why Not: o.id = 43\n  found: o.id = 43\n  kept: c.id = o.customer_id\n    c.id is 8, o.customer_id is 8\n  lost: c.region = 'EU'::text\n    c.region is US")
+    // As one of several statements, with ANALYZE, and next to a query that has a rule of its own to be rewritten.
+    assert lines("explain (analyze, whynot 'o.id = 43') $q")?.contains("lost: c.region")
+    aorta.testing.Server.run("create view eu as select * from customers where region = 'EU'")?
+    assert lines("explain (whynot 'o.id = 43') select o.id from orders o join eu on eu.id = o.customer_id")?.contains("lost: eu.id = o.customer_id")
+    // Every format is still valid, and the plan is where it was.
+    let json = lines("explain (format json, whynot 'o.id = 43') $q")?
+    assert aorta.testing.Server.value("select concat_ws(' ', j->0->'Plan' is not null, j->1->>'Why Not', j->1->'Steps'->2->>'Verdict', j->1->'Steps'->2->>'Because') from (select $$j$$$json$$j$$::jsonb) x(j)")? == "t o.id = 43 lost c.region is US"
+    assert lines("explain (format yaml, whynot 'o.id = 43') $q")?.contains("Verdict: \"lost\"")
+    assert lines("explain (format xml, whynot 'o.id = 43') $q")?.contains("<Verdict>lost</Verdict>")
+}
+/// The hooks are there for every EXPLAIN of the session.
+@pg.test(conf: "session_preload_libraries=whynot") pub fn other_explains_are_as_before() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    let plain = lines("explain (analyze, buffers) select * from orders where id = 42")?
+    assert plain.contains("Planning Time: ") && plain.contains("Execution Time: ") && !plain.contains("Why Not")
+    assert lines("explain (analyze, buffers, format json) select * from pg_class c join pg_index i on i.indrelid = c.oid")?.contains("\"Planning\": {")
+    assert !lines("explain select * from orders")?.contains("Planning Time")
+    assert lines("explain (costs off) insert into orders values (50, 1)")? == "Insert on orders\n  ->  Result"
+    assert lines("explain (costs off) create table x as select 1")? == "Result"
+    aorta.testing.Server.run("prepare p(int) as select * from orders where id = $$1")?
+    assert lines("explain (costs off) execute p(42)")?.contains("orders")
+    assert aorta.testing.Server.error("explain (whybot 'x') select 1")?.message.contains("unrecognized EXPLAIN option")
+}
+@pg.test(conf: "session_preload_libraries=whynot") pub fn explain_refuses() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    for q in ["delete from orders", "create table x as select * from orders"] {
+        assert aorta.testing.Server.error("explain (whynot 'id = 42') $q")?.sqlstate() == "0A000"
+    }
+    assert aorta.testing.Server.error("explain (whynot) select * from orders")?.sqlstate() == "42601"
+    assert aorta.testing.Server.error("explain (whynot 'nope = 42') select * from orders")?.sqlstate() == "42703"
+    // After all of these errors it still answers.
+    assert lines("explain (whynot 'id = 1') select * from orders")?.ends_with("absent: orders.id = 1\n    there is no such row")
+}
+/// PL/pgSQL keeps the tree of the statement, so it must be the same at the second call.
+@pg.test(conf: "session_preload_libraries=whynot") pub fn a_kept_tree_is_not_changed() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    aorta.testing.Server.run("create function f() returns setof text language plpgsql as $$$$ begin return query explain (costs off, whynot 'id = 42') select id from orders where id > 42; end $$$$")?
+    let once = lines("select * from f()")?
+    assert once.contains("lost: orders.id > 42") && lines("select * from f()")? == once
+}
+
+/// The same for groups: the row is in the result if it is in a group that is.
+@pg.test pub fn it_agrees_about_groups() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "from o",
+        "from o having count(*) > 100",
+        "from o where n > 2 group by c_id",
+        "from o where n > 2 group by c_id having count(*) > 2",
+        "from o group by c_id, n having count(*) > 1 and sum(n) > 4",
+        "from o group by c_id having c_id > 3",
+        "from o group by c_id having sum(n) > 20 or c_id is null",
+        "from o group by c_id % 2 having c_id % 2 = 1",
+        "from o join c on c.id = o.c_id where o.n > 1 group by c.region having count(distinct o.id) > 5",
+        "from o join c on c.id = o.c_id left join r on r.o_id = o.id group by c.region, r.status having min(o.n) = 1 and max(r.id) > 30",
+        "from o left join r on r.o_id = o.id group by r.status having r.status <> 'done'",
+        "from o join eu on eu.id = o.c_id group by eu.boss having count(*) > 1",
+        "from o group by rollup (c_id, n) having count(*) between 2 and 5",
+        "from o group by grouping sets ((c_id), (n)) having count(*) > 9",
+        "from o group by o.id having n > 2",
+        "from o group by c_id having exists (select from r where r.id = o.c_id) and bool_or(n is null)",
+    ] {
+        let got = aorta.testing.Server.rows("""
+            select count(*), string_agg(id::text, ' ' order by id) filter (where there <> lost is not true) from (
+              select o.id, o.id in (select unnest(array_agg(o.id)) $q) as there,
+                (select bool_or(verdict in ('lost', 'absent')) from whynot.row($$q$$select count(*) $q$$q$$, 'o.id = ' || o.id)) as lost
+              from o) x
+            """)?
+        if got[0][1] != "NULL" { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "$q: wrong for ${got[0][1]}") }
+        assert got[0][0] == "60"
+    }
+}
+@pg.test pub fn it_says_what_aggregates_do() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("create table sale (id int, shop text, amount numeric, paid bool); insert into sale values (1, 'A', 10, true), (2, 'A', null, false), (3, 'B', 5, true), (4, 'C', 1, true)")?
+    let ask = "select string_agg(verdict || ': ' || condition || ': ' || because, E'\\n' order by step) from whynot.row($$$$ select shop, count(*), sum(amount), count(*) filter (where paid), array_agg(amount) from sale where id < 4 group by shop having count(*) > 1 $$$$, 'id = "
+    assert aorta.testing.Server.value("${ask}2')")? == "found: sale.id = 2: \nkept: sale.id < 4: sale.id is 2\nkept: GROUP BY sale.shop: sale.shop is A\nkept: HAVING count(*) > 1: count(*) is 2\nkept: count(*): \nignored: sum(sale.amount): it leaves out NULLs, and sale.amount is NULL\nignored: count(*) FILTER (WHERE sale.paid): its FILTER is not true for the row\nkept: array_agg(sale.amount): sale.amount is NULL"
+    assert aorta.testing.Server.value("${ask}3')")?.contains("lost: HAVING count(*) > 1: count(*) is 1")
+    assert aorta.testing.Server.value("${ask}4')")? == "found: sale.id = 4: \nlost: sale.id < 4: sale.id is 4\nunknown: GROUP BY sale.shop: the row does not get as far as this, so no group and no aggregate has it"
+}
+@pg.test pub fn windows_lose_nothing() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert aorta.testing.Server.value("select string_agg(verdict::text, ' ') from whynot.row('select rank() over (partition by customer_id order by id) from orders where id > 42 order by 1', 'id = 43')")? == "found kept"
+}
+/// Without the setting, LOAD is enough.
+@pg.test pub fn load_is_enough() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert aorta.testing.Server.value("show session_preload_libraries")? == ""
+    aorta.testing.Server.run("load 'whynot'")?
+    assert lines("explain (whynot 'id = 1') select * from orders")?.contains("absent: orders.id = 1")
+}
+
+@pg.test pub fn it_agrees_about_joins_of_both_sides() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "from o full join r on r.o_id = o.id",
+        "from o full join r on r.o_id = o.id where r.status <> 'done'",
+        "from r full join o on r.o_id = o.id where r.id is null and o.n > 1",
+        "from o full join r on r.o_id = o.id join c on c.id = o.c_id where c.region = 'EU' or r.status = 'open'",
+        "from (o join c on c.id = o.c_id) full join r on r.o_id = o.id where c.region = 'EU'",
+        "from c full join (o join r on r.o_id = o.id) on c.id = o.c_id where r.status is null",
+        "from o left join (r full join c on c.id = r.id) on r.o_id = o.id where c.region = 'US'",
+        "from o join (r full join c on c.id = r.id) on r.o_id = o.id where c.region is null",
+        "from o full join (select id, status from r) x using (id) where x.status = 'open'",
+        "from o join (select id as c_id, region from c) x using (c_id) where x.region = 'EU'",
+        "from (o left join r on r.o_id = o.id) full join c on c.id = o.c_id where c.boss > 2 and r.id is null",
+        "from o, lateral (select * from r where r.o_id = o.id) x where x.status = 'done'",
+        "from o join lateral (select count(*) as many from r where r.o_id = o.id) x on x.many > 0",
+        "from o left join lateral (select * from r where r.o_id = o.id order by r.id limit 1) x on true where x.status is null",
+        "from o cross join lateral generate_series(3, o.n) g where g > 3",
+        "from c, o, lateral (select c.id + o.n as t) x where x.t > 5 and c.id = o.c_id",
+        "from o join c on c.id = o.c_id, lateral unnest(array[c.boss, o.n]) u where u = 2",
+        "from o tablesample bernoulli (50) repeatable (3) where n > 1",
+        "from o tablesample bernoulli (70) repeatable (5) join c on c.id = o.c_id",
+    ] { agrees("select o.id $q")? }
+}
+/// What is ordered has no ties here, so that Postgres has no choice.
+@pg.test pub fn it_agrees_about_the_end() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "select o.id from o order by o.n, o.id limit 10",
+        "select o.id from o order by o.n desc nulls last, o.id offset 45",
+        "select id from o where n > 1 order by c_id, id desc limit 12 offset 7",
+        "select id from o order by id limit null",
+        "select id from o order by id limit 0",
+        "select id from o order by id limit (select count(*) from c) offset (select 2)",
+        "select o.id from o left join r on r.o_id = o.id order by o.n, o.id, r.id limit 15 offset 3",
+        "select id from o order by n fetch first 9 rows with ties",
+        "select distinct o.id from o join r on true where r.id < 4 order by o.id desc limit 11",
+        "select distinct o.id from o left join r on r.o_id = o.id order by 1 limit 20 offset 5",
+        "select id from (select distinct on (c_id) id, c_id from o order by c_id, n, id) o",
+        "select id from o where id in (select distinct on (c_id) id from o order by c_id, n nulls first, id)",
+        "select o.id from o, lateral (select o.id as same) x group by o.id having o.id > 7 order by sum(o.n), o.id limit 9",
+        "select generate_series(o.id, o.id) from o order by 1 limit 30",
+        "select id from o for update",
+    ] {
+        // One is asked about at the outside, where a row of the subquery is meant.
+        agrees(q)?
+    }
+    for q in ["distinct on (c_id) o.id as i, c_id from o order by c_id, n, id", "distinct on (c_id) o.id as i, c_id from o order by c_id, n, id desc limit 4", "distinct on (n) o.id as i, n from o where c_id > 2 order by n desc, id offset 1", "generate_series(1, n), o.id as i from o", "unnest(case when n > 2 then array[o.id] end) as i from o"] {
+        let got = aorta.testing.Server.rows("""
+            select count(*), string_agg(id::text, ' ' order by id) filter (where there is distinct from not lost) from (
+              select o.id, o.id in (select i from (select $q) x where i is not null) as there,
+                (select bool_or(verdict in ('lost', 'absent')) from whynot.row($$q$$select $q$$q$$, 'o.id = ' || o.id)) as lost
+              from o) x
+            """)?
+        if got[0][1] != "NULL" { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "$q: wrong for ${got[0][1]}") }
+        assert got[0][0] == "60"
+    }
+}
+@pg.test pub fn it_agrees_about_sets() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "select o.id from o where n > 2 union select 1000 + r.id from r",
+        "select 1000 + r.id from r union all select o.id from o where n > 2",
+        "select o.id from o intersect select o_id from r where status = 'open'",
+        "select o_id from r intersect select o.id from o where n > 1",
+        "select o.id from o except select o_id from r",
+        "select o.id from o except all select o_id from r where status = 'done'",
+        "select o.id from o where n > 1 except (select o_id from r intersect select id from c)",
+        "(select o.id from o except select o_id from r) intersect select x.id from o x where x.n = 2",
+        "with w as (select o_id from r where status = 'open') select o.id from o intersect select o_id from w",
+        "with w as (select * from o where n > 1) (with v as (select * from r) select o.id from w o union select -1 from v) except select 5",
+        "select o.id from o union all select 1000 + r.id from r order by 1 limit 20",
+        "select o.id from o union select 1000 + r.id from r order by 1 desc offset 60",
+        "select o.id from o intersect select o_id from r order by id limit 6 offset 2",
+        "select o.id from o where n > 1 union all values (0), (-1) order by 1 limit 9",
+        "(select o.id from o order by n, id limit 20) except select o_id from r order by id limit 5",
+        "select 1000 + id from c union all (select o.id from o union all select -r.id from r order by 1 limit 60)",
+        "select distinct o.id from o union all select 1000 + id from c order by 1 limit 13",
+        "select max(o.id) from o where false union all select o_id from r where false",
+        "select max(o.id) from o group by o.id having o.id > 5 union all select 2000 + id from r order by 1 limit 13",
+    ] { agrees(q)? }
+}
+
+fn story(q: view str, which: view str) -> str needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.value("select string_agg(concat_ws(': ', verdict, condition, nullif(because, '')), E'\\n' order by step) from whynot.row($$q$$$q$$q$$, $$q$$$which$$q$$)")?
+}
+@pg.test pub fn it_says_why_at_the_end() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("create table t (id int, grp text, n int); insert into t select i, case when i <= 4 then 'a' else 'b' end, i / 2 from generate_series(1, 10) i")?
+    let found = "found: t.id = 7"
+    assert story("select id from t order by id limit 5", "id = 7")? == "$found\nlost: LIMIT 5: it is row 7 of 10"
+    assert story("select id from t order by id limit 5 offset 5", "id = 7")? == "$found\nkept: LIMIT 5 OFFSET 5: it is row 7 of 10"
+    assert story("select id from t order by id offset 8", "id = 7")? == "$found\nlost: OFFSET 8: it is row 7 of 10"
+    // Rows 6 and 7 have the same n.
+    assert story("select id from t order by n limit 6", "id = 7")?.contains(": it is one of rows 6 to 7 of 10, which ORDER BY does not tell apart, so another run can ")
+    assert story("select id from t order by n limit 5", "id = 7")? == "$found\nlost: LIMIT 5: it is one of rows 6 to 7 of 10, which ORDER BY does not tell apart"
+    assert story("select id from t limit 5", "id = 7")?.contains("LIMIT 5: it is one of 10 rows without ORDER BY, so another run can ")
+    assert story("select id from t where id < 7 order by id limit 5", "id = 7")? == "$found\nlost: t.id < 7: t.id is 7\nunknown: LIMIT 5: the row does not get as far as this"
+    assert story("select distinct on (grp) id, grp from t order by grp, id", "id = 7")? == "$found\nlost: DISTINCT ON (t.grp): another row comes first: id is 5, grp is b"
+    assert story("select distinct on (grp) id, grp from t order by grp, id", "id = 5")? == "found: t.id = 5\nkept: DISTINCT ON (t.grp): it comes first"
+    assert story("select unnest(case when id < 3 then array[1, 2] end) from t", "id = 7")?.ends_with("it returns a set, which is empty for this row")
+    assert story("select id from t intersect select n from t", "t.id = 7")?.starts_with("found: t.id = 7: in SELECT 1 of 2\nlost: INTERSECT: the other side does not have (7)")
+    assert story("select id from t except select 7", "t.id = 7")? == "found: t.id = 7: in SELECT 1 of 2\nlost: EXCEPT: the other side has (7) too"
+    assert story("select 7 except select id from t", "t.id = 7")? == "found: t.id = 7: in SELECT 2 of 2\nlost: EXCEPT: it is on the side that is taken away"
+    assert aorta.testing.Server.error("select * from whynot.row('select id from t union select id from t', 'nope = 7')")?.sqlstate() == "42703"
+    assert story("select t.id from t full join (select 7 as x) y on x = t.id and grp = 'a'", "t.id = 7")? == "$found\nkept: ((y.x = t.id) AND (t.grp = 'a'::text)): an outer join loses no row"
+}
+/// What can be different each time, or fail, is unknown, and all else is still answered.
+@pg.test pub fn it_says_what_it_does_not_know() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("create sequence s; create table t (id int, n int); insert into t select i, i % 3 from generate_series(1, 10) i")?
+    assert story("select id from t where random() < 2 and n > 1 and 1 / n > 0", "id = 3")? == "found: t.id = 3\nunknown: random() < (2)::double precision: it has a volatile function, which can give another answer each time, so it is not run again\nlost: t.n > 1: t.n is 0\nunknown: (1 / t.n) > 0: it raises an error: division by zero"
+    assert story("select nextval('s'), id from t order by id limit 2", "id = 3")?.ends_with("lost: LIMIT 2: it is row 3 of 10")
+    assert story("select id from t order by random() limit 2", "id = 3")?.contains("unknown: LIMIT 2: it has a volatile function")
+    assert story("select id from t join (select nextval('s') as v) x on x.v = t.id", "id = 3")?.contains("unknown: x: it has a volatile")
+    assert story("select n from t group by n having nextval('s') > 0 and count(*) > 3", "id = 3")?.contains("unknown: HAVING nextval(")
+    assert story("select id from t tablesample system (50)", "id = 3")?.contains("unknown: TABLESAMPLE of t")
+    // None of this has run anything that leaves a trace.
+    assert aorta.testing.Server.value("select is_called from s")? == "f"
+    // The condition for the row can have a subquery.
+    assert story("select id from t where n = 0", "id = (select min(id) from t)")?.contains("lost: t.n = 0")
+}
+@pg.test(conf: "session_preload_libraries=whynot") pub fn explain_knows_parameters() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    aorta.testing.Server.run("prepare p(int, text) as select o.id from orders o join customers c on c.id = o.customer_id where o.id > $$1 and c.region = $$2")?
+    let got = lines("explain (costs off, whynot 'o.id = 43') execute p(40 + 1, 'EU')")?
+    assert got.contains(" on orders o") && got.contains("kept: o.id > ") && got.contains("lost: c.region = ") && got.contains("c.region is US, $$2 is EU")
+    assert !lines("explain (whynot 'o.id = 43') execute p('41', 'US')")?.contains("lost")
+    assert lines("explain (whynot 'o.id = 43') execute p(43, 'US')")?.contains("lost: o.id > ")
+    assert aorta.testing.Server.error("explain (whynot 'o.id = 43') execute p(43)")?.sqlstate() == "42601"
+    assert lines("explain (costs off) execute p(40, 'EU')")?.contains("orders")
+    assert lines("explain (whynot 'orders.id = 43') select id from orders union select 1 order by 1 limit 2")?.contains("lost: LIMIT 2")
+    aorta.testing.Server.run("create function f(low int, place text) returns setof text language plpgsql as $$$$ begin return query explain (costs off, whynot 'o.id = 43') select o.id from orders o join customers c on c.id = o.customer_id where o.id > low and c.region = place; end $$$$")?
+    let once = lines("select * from f(42, 'EU')")?
+    assert once.contains("lost: c.region = ") && once.contains("kept: o.id > ") && lines("select * from f(42, 'EU')")? == once
+    assert lines("select * from f(43, 'US')")?.contains("lost: o.id > ")
+}
+@pg.test(conf: "session_preload_libraries=whynot") pub fn explain_tells_of_the_end() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert lines("explain (costs off, whynot 'o.id = 43') select id from orders o order by customer_id desc nulls last limit 1")?.ends_with("lost: LIMIT 1\n    it is row 2 of 3")
+    aorta.testing.Server.run("create table bills (id int primary key, total numeric); insert into bills values (42, 10), (43, 20), (44, null), (45, 40)")?
+    assert lines("explain (costs off, whynot 'id = 43') select id from bills order by total desc nulls last limit 1")?.ends_with("lost: LIMIT 1\n    it is row 2 of 4")
+}
+/// Parts of queries put together at random, others each time. The tables are always the same, so what it prints is enough to repeat it.
+@pg.test pub fn it_agrees_about_anything() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    aorta.testing.Server.run("create function is_there(sql text, id int, out there bool) language plpgsql as $$$$ begin execute 'select coalesce(' || id || ' in (' || sql || '), false)' into there; end $$$$; select setseed((extract(epoch from clock_timestamp()) % 1)::float8)")?
+    let got = aorta.testing.Server.rows("""
+        with q as materialized (
+          select 'select o.id as i ' || f || ' where ' || a || o || b || e as sql, (random() * 59)::int + 1 as id from
+            (select f from unnest(array['from o cross join (select 1 as id, 2 as boss, null as region) c', 'from o join c on c.id = o.c_id', 'from o left join c on c.id = o.c_id', 'from c right join o on c.id = o.c_id and c.boss > 2',
+              'from o full join c on c.id = o.c_id', 'from c full join o on c.id = o.c_id and o.n > 1', 'from o cross join lateral (select * from c where c.id = o.c_id) c',
+              'from o left join lateral (select * from c where c.boss = o.n order by id, region limit 1) c on true', 'from (o join r on r.o_id = o.id) full join c on c.id = o.c_id',
+              'from o left join (r join c on c.id = r.id) on r.o_id = o.id', 'from o join (select distinct on (id) * from c order by id, boss, region) c on c.id = o.c_id']) f) f,
+            (select a from unnest(array['true', 'o.n > 1', 'c.region = $$q$$EU$$q$$', 'c.id is null', 'c.boss <> 3', 'o.id not in (select o_id from r)']) a) a,
+            (select o from unnest(array[' and ', ' or ']) o) o,
+            (select b from unnest(array['o.n is distinct from 2', 'c.region is not null', 'coalesce(c.boss, o.n) < 5', 'not (o.c_id = 4)', 'exists (select from r where r.o_id = o.id)']) b) b,
+            (select e from unnest(array['', ' order by o.n, o.id, c.id, c.boss, c.region limit 14', ' order by c.region desc nulls last, o.id, c.id, c.boss offset 6 rows fetch first 7 rows only',
+              ' group by o.id', ' group by o.id having count(c.id) > 0', ' group by o.id having min(o.n) > 1 order by max(c.id), o.id limit 9', ' union all select 1000 + id from r order by 1 limit 17',
+              ' union select o_id + 1000 from r', ' intersect select o_id from r', ' except select o_id from r where status = $$q$$open$$q$$ order by 1 desc limit 8',
+              ' group by grouping sets ((o.id), (o.id, o.n)) having sum(o.n) > 2']) e) e
+          order by random() limit 300)
+        select sql, id, there, lost from (
+          select sql, id,
+            is_there(sql, id) as there,
+            (select bool_or(verdict in ('lost', 'absent')) from whynot.row(sql, 'o.id = ' || id)) as lost
+          from q) x
+        where there is distinct from not lost
+        """)?
+    for r in got { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "${r[0]}: wrong for ${r[1]}, there: ${r[2]}, lost: ${r[3]}") }
+}

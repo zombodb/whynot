@@ -1,0 +1,235 @@
+/// What comes after the rows are made: functions in the select list that return sets, DISTINCT ON, and LIMIT.
+///
+/// The query runs as it is, with one more column that marks the row. Around it goes a small query that looks at the mark.
+namespace whynot
+
+const MARK: str = "whynot_mark"
+
+/// The query with the mark as its last column. With groups, a group is marked that has the row.
+fn marked(cx: aorta.Context, raw: std.ffi.MutPtr<pgsys.RawStmt>, which: view str, in_groups: bool) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let new = copy(raw)?
+    let ask = if in_groups { "select pg_catalog.bool_or($which) as $MARK" } else { "select ($which) as $MARK" }
+    let mark = items(select_of(the_select(c(cx, ask)?)?).read().targetList)?[0]
+    let s = select_of(new)
+    pgsys.SelectStmt.targetList(s).write(pgsys.lappend(s.read().targetList, to(mark))?)
+    new
+}
+/// The number of the column that marks the row.
+fn mark_of(q: std.ffi.MutPtr<pgsys.Query>) -> i32 needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let all = items(q.read().targetList)?
+    for i in 0..all.len() {
+        let name = as_a<pgsys.TargetEntry>(all[i]).read().resname
+        if !name.is_null() && aorta.c_text(name.raw()) == MARK { return i.to_i32() + 1 }
+    }
+    fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row is not marked")
+}
+
+/// A small query, whose table `q(m)` becomes `sub`, and `m` its column `mark`.
+fn around(cx: aorta.Context, text: view str, sub: std.ffi.MutPtr<pgsys.Query>, mark: i32) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let source = c(cx, text)?
+    let q = analyzed(the_select(source)?, On { source, params: std.ffi.MutPtr.null() })?
+    let at = entry(q, 1)?
+    let names: std.ffi.MutPtr<pgsys.List> = std.ffi.MutPtr.null()
+    for t in items(sub.read().targetList)? {
+        let name = as_a<pgsys.TargetEntry>(t).read().resname
+        names = pgsys.lappend(names, to(pgsys.makeString(if name.is_null() { c(cx, "?column?")? } else { name })?))?
+    }
+    pgsys.RangeTblEntry.subquery(at).write(sub)
+    pgsys.Alias.colnames(at.read().eref).write(names)
+    let parts: Vec<std.ffi.MutPtr<pgsys.Node>> = [to(q.read().targetList), q.read().jointree.read().quals]
+    for part in parts {
+        if part.is_null() { continue }
+        for v in items(pgsys.pull_var_clause(part, INTO_ALL)?)? { pgsys.Var.varattno(to(v)).write(mark.to_i16()) }
+    }
+    q
+}
+const INTO_ALL: i32 = 10      // PVC_RECURSE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS
+
+/// Column `i` of the query that `around` went around.
+fn column(sub: std.ffi.MutPtr<pgsys.Query>, i: u64) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let e: std.ffi.MutPtr<pgsys.Node> = to(as_a<pgsys.TargetEntry>(items(sub.read().targetList)?[i]).read().expr)
+    to(pgsys.makeVar(1, (i + 1).to_i16(), pgsys.exprType(e)?, pgsys.exprTypmod(e)?, pgsys.exprCollation(e)?, 0)?)
+}
+fn target(e: std.ffi.MutPtr<pgsys.Node>, n: u64, name: std.ffi.MutPtr<u8>, sort: u32) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let t = pgsys.makeTargetEntry(to(e), n.to_i16(), name, false)?
+    pgsys.TargetEntry.ressortgroupref(t).write(sort)
+    to(t)
+}
+
+/// Whether the marked row is there.
+fn there(cx: aorta.Context, on: On, q: std.ffi.MutPtr<pgsys.Query>) -> bool needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    first(cx, on, around(cx, "select q.m from (select true as m) q where q.m", copy(q)?, mark_of(q)?)?)? is .Some(_)
+}
+
+/// Adds what is said of the end of a marked query.
+fn output(cx: aorta.Context, on: On, given: std.ffi.MutPtr<pgsys.Query>, mut out: Vec<Finding>) needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let q = given
+    let r = q.read()
+    let words = names(cx, q)?
+    // All columns can be seen from around it. One that is volatile and that nothing depends on is NULL.
+    for t in items(r.targetList)? {
+        let at: std.ffi.MutPtr<pgsys.TargetEntry> = to(t)
+        let e: std.ffi.MutPtr<pgsys.Node> = to(at.read().expr)
+        pgsys.TargetEntry.resjunk(at).write(false)
+        if at.read().ressortgroupref == 0 && !pgsys.expression_returns_set(e)? && volatile(e)? {
+            pgsys.TargetEntry.expr(at).write(to(pgsys.makeNullConst(pgsys.exprType(e)?, pgsys.exprTypmod(e)?, pgsys.exprCollation(e)?)?))
+        }
+    }
+    let again = volatile(to(q))?
+
+    if r.hasTargetSRFs {
+        let sets: Vec<str> = []
+        for t in items(r.targetList)? { let e: std.ffi.MutPtr<pgsys.Node> = to(as_a<pgsys.TargetEntry>(t).read().expr); if pgsys.expression_returns_set(e)? { sets.push(words.of(flat(q, e)?)?) } }
+        let text = std.text.join(sets, ", ")
+        if stopped(out) { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_SO_FAR.clone() }) }
+        else if again { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_AGAIN.clone() }) }
+        else {
+            let all = copy(q)?
+            no_end(all)
+            if there(cx, on, all)? { out.push(Finding { condition: text, verdict: .Kept, because: "" }) }
+            else { out.push(Finding { condition: text, verdict: .Lost, because: "it returns a set, which is empty for this row" }) }
+        }
+    }
+    if r.hasDistinctOn {
+        let keys: Vec<str> = []
+        for d in items(r.distinctClause)? {
+            for t in items(r.targetList)? {
+                let e = as_a<pgsys.TargetEntry>(t).read()
+                if e.ressortgroupref == as_a<pgsys.SortGroupClause>(d).read().tleSortGroupRef { keys.push(words.of(flat(q, to(e.expr))?)?) }
+            }
+        }
+        let text = "DISTINCT ON (${std.text.join(keys, ", ")})"
+        if stopped(out) { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_SO_FAR.clone() }) }
+        else if again { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_AGAIN.clone() }) }
+        else {
+            let all = copy(q)?
+            no_limit(all)
+            if there(cx, on, all)? { out.push(Finding { condition: text, verdict: .Kept, because: "it comes first" }) }
+            else { out.push(Finding { condition: text, verdict: .Lost, because: who_is_first(cx, on, q)? }) }
+        }
+    } else if !r.distinctClause.is_null() && !(r.limitCount.is_null() && r.limitOffset.is_null()) && !again { q = undoubled(cx, on, q)? }
+
+    if r.limitCount.is_null() && r.limitOffset.is_null() { return }
+    // LIMIT can be an expression, with a subquery too.
+    let zero = number(0)?
+    let bounds = first(cx, on, built(q, [], [], [if r.limitCount.is_null() { null_number()? } else { r.limitCount }, if r.limitOffset.is_null() { zero } else { r.limitOffset }])?)?
+    let .Some(bound) = bounds else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "LIMIT has no value") }
+    let skipped = match bound[1] { .Some(x) => x.clone(), .None => "0" }
+    let ties = r.limitOption == pgsys.LIMIT_OPTION_WITH_TIES
+    let text = match bound[0] { .Some(n) => if ties { "FETCH FIRST $n ROWS WITH TIES" } else { "LIMIT $n" }, .None => "" }
+    if skipped != "0" { text = if text == "" { "OFFSET $skipped" } else { "$text OFFSET $skipped" } }
+    if text == "" { return }
+    if stopped(out) { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_SO_FAR.clone() }); return }
+    if again { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_AGAIN.clone() }); return }
+    let count = match bound[0] { .Some(n) => n.clone(), .None => "null" }
+    let kept = there(cx, on, q)?
+    out.push(Finding { condition: text, verdict: if kept { .Kept } else { .Lost }, because: position(cx, on, q, count, skipped, ties, kept)? })
+}
+fn null_number() -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { to(pgsys.makeNullConst(pgsys.Oid { v: 20 }, -1, pgsys.Oid { v: 0 })?) }
+
+/// The first of the rows that DISTINCT ON takes for the same as ours, in words.
+fn who_is_first(cx: aorta.Context, on: On, q: std.ffi.MutPtr<pgsys.Query>) -> str needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let sub = copy(q)?
+    no_end(sub)
+    let mark = mark_of(sub)?
+    // The same DISTINCT ON around it, and a mark on all rows that are in one group with ours.
+    let near = around(cx, "select pg_catalog.bool_or(q.m) over w as $MARK from (select true as m) q window w as (partition by q.m)", sub, mark)?
+    let list: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let all = items(sub.read().targetList)?
+    for i in 0..all.len() { let e = as_a<pgsys.TargetEntry>(all[i]).read(); list.push(target(column(sub, i)?, i + 1, std.ffi.MutPtr.null(), e.ressortgroupref)?) }
+    let of_near = as_a<pgsys.TargetEntry>(items(near.read().targetList)?[0]).read().expr
+    list.push(target(to(of_near), list.len() + 1, c(cx, MARK)?, 0)?)
+    pgsys.Query.targetList(near).write(listed(list)?)
+    pgsys.Query.distinctClause(near).write(copy(q.read().distinctClause)?)
+    pgsys.Query.hasDistinctOn(near).write(true)
+    pgsys.Query.sortClause(near).write(copy(q.read().sortClause)?)
+    for w in items(near.read().windowClause)? { pgsys.WindowClause.partitionClause(to(w)).write(copy(q.read().distinctClause)?) }
+
+    let ask = around(cx, "select q.m from (select true as m) q where q.m", near, list.len().to_i32())?
+    let see: Vec<std.ffi.MutPtr<pgsys.Node>> = [target(column(near, (mark - 1).to_u64())?, 1, std.ffi.MutPtr.null(), 0)?]
+    let vars: Vec<(u64, str)> = []
+    let given = items(q.read().targetList)?
+    for i in 0..given.len() {
+        let e = as_a<pgsys.TargetEntry>(given[i]).read()
+        if i + 1 == mark.to_u64() || e.resname.is_null() { continue }
+        vars.push((see.len(), aorta.c_text(e.resname.raw())))
+        see.push(target(column(near, i)?, see.len() + 1, std.ffi.MutPtr.null(), 0)?)
+    }
+    pgsys.Query.targetList(ask).write(listed(see)?)
+    let by_chance = if q.read().sortClause.is_null() { "without ORDER BY, any of them can be the first" } else { "ORDER BY does not tell them apart, so any of them can be the first" }
+    let .Some(row) = first(cx, on, ask)? else { return by_chance }
+    if row[0] is .Some(m) && m == "t" { return by_chance }
+    let facts = "another row comes first: ${facts_of(row, vars)}"
+    if q.read().sortClause.is_null() { "$facts; $by_chance" } else { facts }
+}
+
+/// DISTINCT as GROUP BY, which is the same, and lets a mark on one of several equal rows be a mark on all of them.
+fn undoubled(cx: aorta.Context, on: On, q: std.ffi.MutPtr<pgsys.Query>) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let r = q.read()
+    let sub = copy(q)?
+    no_end(sub)
+    let mark = mark_of(sub)?
+    let new = around(cx, "select pg_catalog.bool_or(q.m) as $MARK from (select true as m) q", sub, mark)?
+    let list: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let all = items(sub.read().targetList)?
+    let mine: u32 = 0
+    for i in 0..all.len() {
+        let e = as_a<pgsys.TargetEntry>(all[i]).read()
+        if i + 1 == mark.to_u64() { mine = e.ressortgroupref } else { list.push(target(column(sub, i)?, list.len() + 1, e.resname, e.ressortgroupref)?) }
+    }
+    list.push(target(to(as_a<pgsys.TargetEntry>(items(new.read().targetList)?[0]).read().expr), list.len() + 1, c(cx, MARK)?, 0)?)
+    let by: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for d in items(r.distinctClause)? { if as_a<pgsys.SortGroupClause>(d).read().tleSortGroupRef != mine { by.push(copy(d)?) } }
+    pgsys.Query.targetList(new).write(listed(list)?)
+    pgsys.Query.groupClause(new).write(listed(by)?)
+    pgsys.Query.sortClause(new).write(copy(r.sortClause)?)
+    pgsys.Query.limitCount(new).write(r.limitCount)
+    pgsys.Query.limitOffset(new).write(r.limitOffset)
+    pgsys.Query.limitOption(new).write(r.limitOption)
+    new
+}
+
+/// Where the row is among all, in words. Rows that ORDER BY does not tell apart share their places.
+fn position(cx: aorta.Context, on: On, q: std.ffi.MutPtr<pgsys.Query>, count: view str, skipped: view str, ties: bool, kept: bool) -> str needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let sub = copy(q)?
+    let order = sub.read().sortClause
+    if !sub.read().hasDistinctOn { pgsys.Query.sortClause(sub).write(std.ffi.MutPtr.null()) }
+    no_limit(sub)
+    let last = "($skipped::pg_catalog.int8 + $count::pg_catalog.int8)"
+    let cut = if ties { "false" } else { "coalesce(pg_catalog.rank() over w <= $last and pg_catalog.count(*) over w > $last, false)" }
+    let ask = around(cx, """
+        select q.m, pg_catalog.rank() over w, pg_catalog.count(*) over w, pg_catalog.count(*) over (),
+          (pg_catalog.rank() over w <= $skipped::pg_catalog.int8 and pg_catalog.count(*) over w > $skipped::pg_catalog.int8) or $cut
+        from (select true as m) q window w as (order by q.m)
+        order by 1 desc nulls last, pg_catalog.rank() over w > $skipped::pg_catalog.int8 desc, 2
+        """, sub, mark_of(sub)?)?
+    let list = items(ask.read().targetList)?
+    let by: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for o in items(order)? {
+        let new: std.ffi.MutPtr<pgsys.SortGroupClause> = to(copy(o)?)
+        let all = items(sub.read().targetList)?
+        for i in 0..all.len() {
+            if as_a<pgsys.TargetEntry>(all[i]).read().ressortgroupref != new.read().tleSortGroupRef { continue }
+            let mine = 1000 + by.len().to_u32()
+            let t = target(column(sub, i)?, list.len() + 1, std.ffi.MutPtr.null(), mine)?
+            pgsys.TargetEntry.resjunk(to(t)).write(true)
+            list.push(t)
+            pgsys.SortGroupClause.tleSortGroupRef(new).write(mine)
+            break
+        }
+        by.push(to(new))
+    }
+    pgsys.Query.targetList(ask).write(listed(list)?)
+    for w in items(ask.read().windowClause)? {
+        let at: std.ffi.MutPtr<pgsys.WindowClause> = to(w)
+        if !at.read().orderClause.is_null() { pgsys.WindowClause.orderClause(at).write(listed(by)?) }
+    }
+    let .Some(row) = first(cx, on, ask)? else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row has no place") }
+    let is: Vec<str> = []
+    for v in row { is.push(match v { .Some(x) => x.clone(), .None => "NULL" }) }
+    let (from, till, all) = (is[1].clone(), is[2].clone(), is[3].clone())
+    let chance = if is[4] == "t" { if kept { ", so another run can leave it out" } else { ", so another run can have it" } } else { "" }
+    if from == till { "it is row $from of $all" }
+    else if order.is_null() { "it is one of $all rows without ORDER BY$chance" }
+    else { "it is one of rows $from to $till of $all, which ORDER BY does not tell apart$chance" }
+}

@@ -51,7 +51,19 @@ All conditions are tried, not only the first that fails. Without the ones that a
 
 It runs the query, in parts, also for a plain `EXPLAIN`, as the user who asks and with that user's rights. A row that a policy hides from you is `absent`, like one that does not exist.
 
-**Not yet:** `LIMIT`, `UNION`, `FULL JOIN`, `LATERAL`, `DISTINCT ON`, volatile functions, statements with parameters. These are refused. An error in a condition, such as a division by zero, ends the whole.
+It explains one `SELECT` with all that can be in it: joins of every kind, `LATERAL`, subqueries, `GROUP BY` and `HAVING`, `DISTINCT ON`, `UNION`, `INTERSECT` and `EXCEPT`, `ORDER BY` with `LIMIT` and `OFFSET`. With `EXPLAIN`, also `EXECUTE` of a prepared statement, and a query in PL/pgSQL with its variables.
+
+```text
+explain (whynot 'id = 7') select id from t order by n limit 5;
+   lost: LIMIT 5
+     it is one of rows 6 to 7 of 10, which ORDER BY does not tell apart
+```
+
+**What it does not run again is `unknown`:** a condition with a volatile function such as `random()` or `nextval()`, and a `TABLESAMPLE` without `REPEATABLE`. A condition that raises an error, such as a division by zero, is `unknown` too, with the error as the reason. All others are still answered.
+
+**With `UNION` and its like,** each `SELECT` that knows the names in your condition is explained, one after the other. The row is in the result if one of them loses nothing.
+
+**What it refuses:** statements that write, also in a `WITH`, and rows of a subquery that has a volatile function.
 
 This is early. [DESIGN.md](DESIGN.md) has how it works, and what comes next.
 

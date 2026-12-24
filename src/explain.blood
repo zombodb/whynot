@@ -1,0 +1,167 @@
+/// EXPLAIN (WHYNOT 'o.id = 42') SELECT ..
+namespace whynot
+
+/// Takes our option out before Postgres refuses it. What it asks goes along in `utilityStmt` of the query, which a SELECT does not use,
+/// and which nobody looks at before `Answer`: so there is nothing to forget after an error, and an EXPLAIN within another is no problem.
+pub layer Ask: pgapi.ProcessUtility_hook needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } {
+    fn call(move h: pgapi.ProcessUtility) -> pgapi.Chained fails { aorta.Error } {
+        let given: std.ffi.MutPtr<pgsys.PlannedStmt> = std.ffi.MutPtr.from_raw(h.pstmt.raw().raw())
+        if asked(given)? is .Some(which) {
+            // The tree can be one that Postgres keeps, so a copy is changed.
+            let plan = copy(given)?
+            let e: std.ffi.MutPtr<pgsys.ExplainStmt> = std.ffi.MutPtr.from_raw(plan.read().utilityStmt.raw())
+            let others: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+            for o in items(e.read().options)? { if !is_ours(o) { others.push(o) } }
+            pgsys.ExplainStmt.options(e).write(listed(others)?)
+            let query: std.ffi.MutPtr<pgsys.Query> = std.ffi.MutPtr.from_raw(e.read().query.raw())
+            let raw: std.ffi.MutPtr<pgsys.RawStmt> = std.ffi.MutPtr.null()
+            let does = query.read().utilityStmt
+            if !does.is_null() && does.read().r#type == pgsys.T_ExecuteStmt {
+                // The statement that was prepared takes the place of EXECUTE, with the values it is given.
+                let given: std.ffi.MutPtr<pgsys.ParamListInfoData> = match h.params { .Some(p) => std.ffi.MutPtr.from_raw(p.raw().raw()), .None => std.ffi.MutPtr.null() }
+                let p = prepared(aorta.here().cx(), to(does), On { source: std.ffi.MutPtr.from_raw(h.queryString.raw().raw()), params: given })?
+                raw = p.raw
+                query = analyzed(raw, p.on)?
+                pgsys.ExplainStmt.query(e).write(to(query))
+                h.queryString = pgapi.CString.lent(aorta.here(), p.on.source)
+                h.params = if p.on.params.is_null() { .None } else { .Some(pgapi.ParamListInfo.lent(aorta.here(), p.on.params)) }
+                // The places in the old text mean nothing in this one.
+                pgsys.PlannedStmt.stmt_location(plan).write(-1)
+                pgsys.PlannedStmt.stmt_len(plan).write(0)
+            } else {
+                if query.read().commandType != pgsys.CMD_SELECT { fail unsupported("anything but a SELECT") }
+                raw = explained(std.ffi.MutPtr.from_raw(h.queryString.raw().raw()), plan.read().stmt_location)?
+            }
+            pgsys.Query.utilityStmt(query).write(std.ffi.MutPtr.from_raw(listed([std.ffi.MutPtr.from_raw(which.raw()), std.ffi.MutPtr.from_raw(raw.raw())])?.raw()))
+            h.pstmt = pgapi.PlannedStmt.lent(aorta.here(), plan)
+        }
+        h.prev()?
+    }
+}
+fn is_ours(option: std.ffi.MutPtr<pgsys.Node>) -> bool needs { pgsys.Raw } { aorta.c_text(std.ffi.MutPtr.from_raw<pgsys.DefElem>(option.raw()).read().defname.raw()) == "whynot" }
+/// The value of our option.
+fn asked(plan: std.ffi.MutPtr<pgsys.PlannedStmt>) -> Option<std.ffi.MutPtr<pgsys.String>> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let node = plan.read().utilityStmt
+    if node.is_null() || node.read().r#type != pgsys.T_ExplainStmt { return .None }
+    for o in items(std.ffi.MutPtr.from_raw<pgsys.ExplainStmt>(node.raw()).read().options)? {
+        if !is_ours(o) { continue }
+        let value = std.ffi.MutPtr.from_raw<pgsys.DefElem>(o.raw()).read().arg
+        if value.is_null() || value.read().r#type != pgsys.T_String {
+            fail aorta.Error { state: pgsys.ERRCODE_SYNTAX_ERROR, message: "WHYNOT needs a condition that says which row", hint: "Write it as a text, such as EXPLAIN (WHYNOT 'id = 42') SELECT .." }
+        }
+        return .Some(std.ffi.MutPtr.from_raw(value.raw()))
+    }
+    .None
+}
+struct Prepared { raw: std.ffi.MutPtr<pgsys.RawStmt>, on: On }
+/// What EXECUTE would run. A value is made as EXECUTE makes it, with the type that PREPARE gave it.
+fn prepared(cx: aorta.Context, does: std.ffi.MutPtr<pgsys.ExecuteStmt>, outer: On) -> Prepared needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let plan = pgsys.FetchPreparedStatement(does.read().name, true)?.read().plansource.read()
+    if plan.raw_parse_tree.is_null() { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
+    let raw = copy(plan.raw_parse_tree)?
+    only_select(raw)?
+    let values = items(does.read().params)?
+    if values.len().to_i32() != plan.num_params { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "the prepared statement needs ${plan.num_params} values, and this gives it ${values.len()}") }
+    let on = On { source: pgsys.pstrdup(plan.query_string)?, params: std.ffi.MutPtr.null() }
+    if values.is_empty() { return Prepared { raw, on } }
+    let list = pgsys.makeParamList(plan.num_params)?
+    for i in 0..values.len() {
+        let typ = plan.param_types.read_at(i)
+        let ask = the_select(c(cx, "select null::pg_catalog.int4 as v")?)?
+        let cast: std.ffi.MutPtr<pgsys.TypeCast> = to(as_a<pgsys.ResTarget>(items(select_of(ask).read().targetList)?[0]).read().val)
+        pgsys.TypeCast.arg(cast).write(copy(values[i])?)
+        pgsys.TypeCast.typeName(cast).write(pgsys.makeTypeNameFromOid(typ, -1)?)
+        let made = as_a<pgsys.TargetEntry>(items(analyzed(ask, outer)?.read().targetList)?[0]).read().expr
+        let node: std.ffi.MutPtr<pgsys.Node> = to(made)
+        let is: pgsys.Const = as_a<pgsys.Const>(to(pgsys.evaluate_expr(made, typ, -1, pgsys.exprCollation(node)?)?)).read()
+        pgsys.ParamListInfoData.params(list).write_at(i, pgsys.ParamExternData { value: is.constvalue, isnull: is.constisnull, pflags: pgsys.PARAM_FLAG_CONST.to_u16(), ptype: typ })
+    }
+    Prepared { raw, on: On { source: on.source, params: list } }
+}
+
+/// The query that is explained, as Postgres first read it: the names in our condition are looked up in that.
+fn explained(source: std.ffi.MutPtr<u8>, location: i32) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let all = items(pgsys.pg_parse_query(source)?)?
+    for a in all {
+        let one: std.ffi.MutPtr<pgsys.RawStmt> = std.ffi.MutPtr.from_raw(a.raw())
+        let r = one.read()
+        if (all.len() > 1 && r.stmt_location != location) || r.stmt.read().r#type != pgsys.T_ExplainStmt { continue }
+        pgsys.RawStmt.stmt(one).write(std.ffi.MutPtr.from_raw<pgsys.ExplainStmt>(r.stmt.raw()).read().query)
+        only_select(one)?
+        return one
+    }
+    fail unsupported("an EXPLAIN that is not in the text of the statement")
+}
+
+/// Puts the answer below the plan.
+pub layer Answer: pgapi.ExplainOneQuery_hook needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } {
+    fn call(move h: pgapi.ExplainOneQuery) -> pgapi.Chained fails { aorta.Error } {
+        let query: std.ffi.MutPtr<pgsys.Query> = std.ffi.MutPtr.from_raw(h.query.raw().raw())
+        let es: std.ffi.MutPtr<pgsys.ExplainState> = std.ffi.MutPtr.from_raw(h.es.raw().raw())
+        let source: std.ffi.MutPtr<u8> = match h.queryString { .Some(s) => std.ffi.MutPtr.from_raw(s.raw().raw()), .None => std.ffi.MutPtr.null() }
+        let params: std.ffi.MutPtr<pgsys.ParamListInfoData> = match h.params { .Some(p) => std.ffi.MutPtr.from_raw(p.raw().raw()), .None => std.ffi.MutPtr.null() }
+        let note = query.read().utilityStmt
+        if query.read().commandType != pgsys.CMD_SELECT || note.is_null() { return explain_as_usual(move h)? }
+        pgsys.Query.utilityStmt(query).write(std.ffi.MutPtr.null())
+        let done = explain_as_usual(move h)?
+        let parts = items(std.ffi.MutPtr.from_raw(note.raw()))?
+        let which = aorta.c_text(std.ffi.MutPtr.from_raw<pgsys.String>(parts[0].raw()).read().sval.raw())
+        let cx = aorta.here().cx()
+        tell(cx, es, which, explain(cx, On { source, params }, to(parts[1]), which)?)?
+        done
+    }
+}
+
+fn Verdict.word(v: Verdict) -> str { match v { .Found => "found", .Absent => "absent", .Kept => "kept", .Lost => "lost", .Ignored => "ignored", .Unknown => "unknown" } }
+
+fn tell(cx: aorta.Context, es: std.ffi.MutPtr<pgsys.ExplainState>, which: view str, found: Vec<Finding>) needs { pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    if es.read().format == pgsys.EXPLAIN_FORMAT_TEXT {
+        let text = "Why Not: $which\n"
+        for f in found {
+            text.push("  ${f.verdict.word()}: ${f.condition}\n")
+            if f.because != "" { text.push("    ${f.because}\n") }
+        }
+        pgsys.appendStringInfoString(es.read().str, c(cx, text)?)?
+        return
+    }
+    // Beside the plan, in the list that EXPLAIN gives.
+    pgsys.ExplainOpenGroup(c(cx, "Why Not")?, std.ffi.MutPtr.null(), true, es)?
+    pgsys.ExplainPropertyText(c(cx, "Why Not")?, c(cx, which)?, es)?
+    pgsys.ExplainOpenGroup(c(cx, "Steps")?, c(cx, "Steps")?, false, es)?
+    for f in found {
+        pgsys.ExplainOpenGroup(c(cx, "Step")?, std.ffi.MutPtr.null(), true, es)?
+        pgsys.ExplainPropertyText(c(cx, "Condition")?, c(cx, f.condition)?, es)?
+        pgsys.ExplainPropertyText(c(cx, "Verdict")?, c(cx, f.verdict.word())?, es)?
+        pgsys.ExplainPropertyText(c(cx, "Because")?, c(cx, f.because)?, es)?
+        pgsys.ExplainCloseGroup(c(cx, "Step")?, std.ffi.MutPtr.null(), true, es)?
+    }
+    pgsys.ExplainCloseGroup(c(cx, "Steps")?, c(cx, "Steps")?, false, es)?
+    pgsys.ExplainCloseGroup(c(cx, "Why Not")?, std.ffi.MutPtr.null(), true, es)?
+}
+
+@pg.only(min: 17)
+fn explain_as_usual(move h: pgapi.ExplainOneQuery) -> pgapi.Chained needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } { h.prev()? }
+/// Before 17 whoever has this hook does all that Postgres does without it, for every EXPLAIN. This is `ExplainOneQuery` of explain.c.
+@pg.only(max: 16)
+fn explain_as_usual(move h: pgapi.ExplainOneQuery) -> pgapi.Chained needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let (query, options, es): (u64, i32, u64) = (h.query.raw().raw(), h.cursorOptions, h.es.raw().raw())
+    let into: u64 = match h.into { .Some(x) => x.raw().raw(), .None => 0 }
+    let source: u64 = match h.queryString { .Some(x) => x.raw().raw(), .None => 0 }
+    let params: u64 = match h.params { .Some(x) => x.raw().raw(), .None => 0 }
+    let env: u64 = match h.queryEnv { .Some(x) => x.raw().raw(), .None => 0 }
+    if h.prev()? is .Some(done) { return done }
+    let cx = aorta.here().cx()
+    let state: std.ffi.MutPtr<pgsys.ExplainState> = std.ffi.MutPtr.from_raw(es)
+    let before = cx.place(pgsys.Globals.pgBufferUsage().read())?
+    let start = pgapi.Backend.GetCurrentTimestamp()
+    let plan = pgsys.pg_plan_query(std.ffi.MutPtr.from_raw(query), std.ffi.MutPtr.from_raw(source), options, std.ffi.MutPtr.from_raw(params))?
+    let took = cx.place(as_instr((pgapi.Backend.GetCurrentTimestamp() - start) * 1000))?
+    let used: std.ffi.MutPtr<pgsys.BufferUsage> = cx.zeroed()?
+    pgsys.BufferUsageAccumDiff(used, pgsys.Globals.pgBufferUsage(), before)?
+    pgsys.ExplainOnePlan(plan, std.ffi.MutPtr.from_raw(into), state, std.ffi.MutPtr.from_raw(source), std.ffi.MutPtr.from_raw(params), std.ffi.MutPtr.from_raw(env), took, if state.read().buffers { used } else { std.ffi.MutPtr.null() })?
+    pgapi.Chained.by_hand()
+}
+@pg.only(max: 15)
+fn as_instr(ns: i64) -> pgsys.timespec { pgsys.timespec { tv_sec: ns / 1000000000, tv_nsec: ns % 1000000000 } }
+@pg.only(min: 16, max: 16)
+fn as_instr(ns: i64) -> pgsys.instr_time { pgsys.instr_time { ticks: ns } }

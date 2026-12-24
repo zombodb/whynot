@@ -1,0 +1,175 @@
+/// GROUP BY, HAVING and the aggregates.
+namespace whynot
+
+/// What becomes of the row in GROUP BY, HAVING and the aggregates. `bool_or(which)` in HAVING says whether the row is in a group,
+/// so the conditions of HAVING are added one at a time, as those of WHERE are.
+fn grouped(cx: aorta.Context, on: On, raw: std.ffi.MutPtr<pgsys.RawStmt>, which: view str, base: std.ffi.MutPtr<pgsys.Query>, have: [i32], kept: [std.ffi.MutPtr<pgsys.Node>], counted: bool) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let other = copy(raw)?
+    let at: std.ffi.MutPtr<pgsys.SelectStmt> = std.ffi.MutPtr.from_raw(other.read().stmt.raw())
+    let text = c(cx, "select having pg_catalog.bool_or($which)")?
+    let ours = select_of(the_select(text)?).read().havingClause
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = [ours]
+    let theirs = at.read().havingClause
+    if !theirs.is_null() { for h in items(pgsys.make_ands_implicit(std.ffi.MutPtr.from_raw(theirs.raw()))?)? { all.push(h) } }
+    pgsys.SelectStmt.havingClause(at).write(std.ffi.MutPtr.from_raw(pgsys.make_ands_explicit(listed(all)?)?.raw()))
+    let q = analyzed(other, on)?
+    let words = names(cx, q)?
+
+    // The columns of GROUP BY stay, since it refers to them.
+    let keys: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let of: Vec<str> = []
+    for g in items(q.read().groupClause)? {
+        let sort = std.ffi.MutPtr.from_raw<pgsys.SortGroupClause>(g.raw()).read().tleSortGroupRef
+        for t in items(q.read().targetList)? {
+            let e: std.ffi.MutPtr<pgsys.TargetEntry> = std.ffi.MutPtr.from_raw(t.raw())
+            if e.read().ressortgroupref == sort { keys.push(t); of.push(words.of(flat(q, std.ffi.MutPtr.from_raw(e.read().expr.raw()))?)?) }
+        }
+    }
+    let label = if of.is_empty() { "all rows in one group" } else { "GROUP BY ${std.text.join(of.clone(), ", ")}" }
+    let out: Vec<Finding> = []
+    if !counted {
+        out.push(Finding { condition: label, verdict: .Unknown, because: "$NOT_SO_FAR, so no group and no aggregate has it" })
+        return out
+    }
+    let conditions = items(pgsys.make_ands_implicit(std.ffi.MutPtr.from_raw(q.read().havingQual.raw()))?)?
+    let holds: Vec<std.ffi.MutPtr<pgsys.Node>> = [conditions[0]]
+    if volatile(to(with_groups(q, keys, holds, [])?))? {
+        out.push(Finding { condition: label, verdict: .Unknown, because: NOT_AGAIN.clone() })
+        return out
+    }
+    // What is unknown has its reason here, and is not run again.
+    let verdicts: Vec<(Verdict, str)> = []
+    for i in 1..conditions.len() {
+        if volatile(conditions[i])? { verdicts.push((.Unknown, NOT_AGAIN.clone())); continue }
+        let with = holds.clone()
+        with.push(conditions[i])
+        let got = tried(cx, on, with_groups(q, keys, with, [])?)?
+        if got.error is .Some(e) { verdicts.push((.Unknown, "it raises an error: $e")) }
+        else if got.row is .Some(_) { holds = with; verdicts.push((.Kept, "")) } else { verdicts.push((.Lost, "")) }
+    }
+    // One group that has the row, and what it has in it.
+    let targets: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let reads: Vec<(u64, Vec<(u64, str)>)> = []
+    for i in 1..conditions.len() {
+        let value = keys.len() + targets.len()
+        let vars: Vec<(u64, str)> = []
+        if verdicts[i - 1].0 == .Unknown { reads.push((value, vars)); continue }
+        targets.push(conditions[i])
+        for v in items(pgsys.pull_var_clause(conditions[i], AGGREGATES_THEMSELVES)?)? {
+            let name = words.of(flat(q, v)?)?
+            if named(vars, name) { continue }
+            vars.push((keys.len() + targets.len(), name))
+            targets.push(v)
+        }
+        reads.push((value, vars))
+    }
+    let .Some(row) = first(cx, on, with_groups(q, keys, holds, targets)?)? else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row is in no group") }
+    let group: Vec<(u64, str)> = []
+    for i in 0..of.len() { group.push((i, of[i].clone())) }
+    out.push(Finding { condition: label, verdict: .Kept, because: facts_of(row, group) })
+    for i in 0..reads.len() {
+        let (value, vars) = reads[i]
+        let facts = facts_of(row, vars)
+        let (verdict, reason) = verdicts[i]
+        let because = if verdict == .Unknown { reason.clone() } else if verdict == .Lost && row[value] is .None { "it is NULL, which is not true: $facts" } else { facts }
+        out.push(Finding { condition: "HAVING ${words.of(flat(q, conditions[i + 1])?)?}", verdict, because })
+    }
+    for f in aggregates(cx, on, base, have, kept)? { out.push(Finding { condition: f.condition.clone(), verdict: f.verdict, because: f.because.clone() }) }
+    out
+}
+
+/// What each aggregate makes of the row: nothing, if its FILTER does not hold, or if it leaves out NULLs and gets one.
+fn aggregates(cx: aorta.Context, on: On, base: std.ffi.MutPtr<pgsys.Query>, have: [i32], kept: [std.ffi.MutPtr<pgsys.Node>]) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let words = names(cx, base)?
+    let out: Vec<Finding> = []
+    let targets: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let reads: Vec<(str, bool, Option<u64>, Vec<(u64, str)>)> = []
+    let found = items(pgsys.pull_var_clause(std.ffi.MutPtr.from_raw(base.read().targetList.raw()), AGGREGATES_THEMSELVES)?)?
+    if !base.read().havingQual.is_null() { for h in items(pgsys.pull_var_clause(base.read().havingQual, AGGREGATES_THEMSELVES)?)? { found.push(h) } }
+    for n in found {
+        if n.read().r#type != pgsys.T_Aggref { continue }
+        let a = std.ffi.MutPtr.from_raw<pgsys.Aggref>(n.raw()).read()
+        let text = words.of(n)?
+        let seen = false
+        for r in reads { if r.0 == text { seen = true } }
+        if seen || a.aggkind != 110 { continue }        // 'n': an ordinary one
+        if volatile(n)? { out.push(Finding { condition: text, verdict: .Unknown, because: NOT_AGAIN.clone() }); continue }
+        let filter: Option<u64> = .None
+        if !a.aggfilter.is_null() { filter = .Some(targets.len()); targets.push(std.ffi.MutPtr.from_raw(a.aggfilter.raw())) }
+        let gets: Vec<(u64, str)> = []
+        for t in items(a.args)? {
+            let e = std.ffi.MutPtr.from_raw<pgsys.TargetEntry>(t.raw()).read()
+            if e.resjunk { continue }
+            let x: std.ffi.MutPtr<pgsys.Node> = std.ffi.MutPtr.from_raw(e.expr.raw())
+            gets.push((targets.len(), words.of(x)?))
+            targets.push(x)
+        }
+        reads.push((text, leaves_out_nulls(cx, a.aggfnoid)?, filter, gets))
+    }
+    if reads.is_empty() { return out }
+    let .Some(row) = first(cx, on, built(base, have, kept, targets)?)? else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row was there and is not any more") }
+    for (text, strict, filter, gets) in reads {
+        let null = false
+        for (at, _) in gets { if row[at] is .None { null = true } }
+        let facts = facts_of(row, gets)
+        let filtered = match filter { .Some(f) => match row[f] { .Some(x) => x != "t", .None => true }, .None => false }
+        out.push(if filtered { Finding { condition: text.clone(), verdict: .Ignored, because: "its FILTER is not true for the row" } }
+            else if strict && null { Finding { condition: text.clone(), verdict: .Ignored, because: "it leaves out NULLs, and $facts" } }
+            else { Finding { condition: text.clone(), verdict: .Kept, because: facts } })
+    }
+    out
+}
+/// A strict transition function is not called for a NULL. Some of Postgres's own are not strict and leave NULLs out themselves.
+fn leaves_out_nulls(cx: aorta.Context, f: pgsys.Oid) -> bool needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let row = pgsys.SearchSysCache1(aggfnoid(), pgsys.ObjectIdGetDatum(f))?
+    if row.is_null() { return false }
+    let step = std.ffi.MutPtr.from_raw<pgsys.FormData_pg_aggregate>(pgsys.GETSTRUCT(row)?.raw()).read().aggtransfn
+    pgsys.ReleaseSysCache(row)?
+    if pgsys.func_strict(step)? { return true }
+    if f.v >= 16384 { return false }
+    let name = aorta.c_text(pgsys.get_func_name(f)?.raw())
+    name == "sum" || name == "avg" || name == "string_agg" || name.starts_with("var") || name.starts_with("stddev")
+}
+/// C has an enum here and an `int` there, and from 19 on that enum is signed.
+@pg.only(max: 18)
+fn aggfnoid() -> i32 { pgsys.AGGFNOID.to_i32() }
+@pg.only(min: 19)
+fn aggfnoid() -> i32 { pgsys.AGGFNOID }
+const AGGREGATES_THEMSELVES: i32 = 9      // PVC_INCLUDE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS
+
+fn facts_of(row: Vec<Option<str>>, vars: Vec<(u64, str)>) -> str {
+    let is: Vec<str> = []
+    for (t, name) in vars { is.push(match row[t] { .Some(x) => "$name is $x", .None => "$name is NULL" }) }
+    std.text.join(is, ", ")
+}
+
+/// The whole query, with only these conditions in HAVING. Its rows are the groups for which they hold.
+fn with_groups(q: std.ffi.MutPtr<pgsys.Query>, keys: [std.ffi.MutPtr<pgsys.Node>], conditions: [std.ffi.MutPtr<pgsys.Node>], targets: [std.ffi.MutPtr<pgsys.Node>]) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let new = copy(q)?
+    let list: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for k in keys {
+        let e: std.ffi.MutPtr<pgsys.TargetEntry> = std.ffi.MutPtr.from_raw(copy(k)?.raw())
+        pgsys.TargetEntry.resno(e).write((list.len() + 1).to_i16())
+        pgsys.TargetEntry.resjunk(e).write(false)
+        list.push(std.ffi.MutPtr.from_raw(e.raw()))
+    }
+    for t in targets { list.push(std.ffi.MutPtr.from_raw(pgsys.makeTargetEntry(std.ffi.MutPtr.from_raw(copy(t)?.raw()), (list.len() + 1).to_i16(), std.ffi.MutPtr.null(), false)?.raw())) }
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for h in conditions { all.push(copy(h)?) }
+    pgsys.Query.targetList(new).write(listed(list)?)
+    pgsys.Query.havingQual(new).write(std.ffi.MutPtr.from_raw(pgsys.make_ands_explicit(listed(all)?)?.raw()))
+    no_end(new)
+    no_windows(new)
+    new
+}
+fn no_windows(q: std.ffi.MutPtr<pgsys.Query>) needs { pgsys.Raw } {
+    pgsys.Query.hasWindowFuncs(q).write(false)
+    pgsys.Query.windowClause(q).write(std.ffi.MutPtr.null())
+}
+/// From 18 on, what is grouped by is a column of a table of its own. In words it is what it stands for.
+@pg.only(max: 17)
+fn flat(q: std.ffi.MutPtr<pgsys.Query>, n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { n }
+@pg.only(min: 18)
+fn flat(q: std.ffi.MutPtr<pgsys.Query>, n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if q.read().hasGroupRTE { pgsys.flatten_group_exprs(std.ffi.MutPtr.null(), q, copy(n)?)? } else { n }
+}

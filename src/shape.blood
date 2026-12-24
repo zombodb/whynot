@@ -1,0 +1,232 @@
+/// The parts of FROM and WHERE, and the query with only some of them.
+namespace whynot
+
+/// A condition, or an outer join, which adds the tables in `fills` and never loses a row.
+struct Step { node: std.ffi.MutPtr<pgsys.Node>, rels: Vec<i32>, fills: Vec<i32>, join: i32, done: bool }
+
+/// `leaves` are the tables that inner joins connect. Those in one of `groups` come together or not at all. `deps` has what a LATERAL needs.
+struct Shape { steps: Vec<Step>, leaves: Vec<i32>, groups: Vec<Vec<i32>>, deps: Vec<(i32, Vec<i32>)>, samples: Vec<(i32, std.ffi.MutPtr<pgsys.TableSampleClause>)> }
+
+/// Adds what these tables cannot be without.
+fn close(mut have: Vec<i32>, shape: Shape) {
+    let more = true
+    while more {
+        let before = have.len()
+        for g in shape.groups { if any_in(g, have) { add(mut have, g) } }
+        for (t, needed) in shape.deps { if have.contains(t) { add(mut have, needed) } }
+        for s in shape.steps { if s.join != 0 && any_in(s.fills, have) { add(mut have, s.fills); add(mut have, s.rels) } }
+        more = have.len() > before
+    }
+}
+/// Adds what cannot be there without these tables.
+fn spread(mut gone: Vec<i32>, shape: Shape) {
+    let more = true
+    while more {
+        let before = gone.len()
+        for g in shape.groups { if any_in(g, gone) { add(mut gone, g) } }
+        for (t, needed) in shape.deps { if any_in(needed, gone) && !gone.contains(t) { gone.push(t) } }
+        more = gone.len() > before
+    }
+}
+
+/// Notes what a table needs, and takes a TABLESAMPLE out.
+fn look_at_table(q: std.ffi.MutPtr<pgsys.Query>, t: i32, mut shape: Shape) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let at = entry(q, t)?
+    let r = at.read()
+    if !r.tablesample.is_null() {
+        shape.samples.push((t, r.tablesample))
+        pgsys.RangeTblEntry.tablesample(at).write(std.ffi.MutPtr.null())
+    }
+    if !r.lateral { return }
+    let (node, level): (std.ffi.MutPtr<pgsys.Node>, i32) = if r.rtekind == pgsys.RTE_SUBQUERY { (to(r.subquery), 1) } else if r.rtekind == pgsys.RTE_FUNCTION { (to(r.functions), 0) }
+        else if r.rtekind == pgsys.RTE_TABLEFUNC { (to(r.tablefunc), 0) } else { (to(r.values_lists), 0) }
+    shape.deps.push((t, members(pgsys.pull_varnos_of_level(std.ffi.MutPtr.null(), flattened(q, node)?, level)?)?))
+}
+/// Whether a table of the query, which is not one of the database, can have other rows each time.
+fn unsteady(q: std.ffi.MutPtr<pgsys.Query>, t: i32) -> bool needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let r = entry(q, t)?.read()
+    if r.rtekind == pgsys.RTE_SUBQUERY { return volatile(to(r.subquery))? }
+    if r.rtekind == pgsys.RTE_FUNCTION { return volatile(to(r.functions))? }
+    if r.rtekind == pgsys.RTE_VALUES { return volatile(to(r.values_lists))? }
+    if r.rtekind == pgsys.RTE_CTE && r.ctelevelsup == 0 {
+        for w in items(q.read().cteList)? {
+            let w = as_a<pgsys.CommonTableExpr>(w).read()
+            if aorta.c_text(w.ctename.raw()) == aorta.c_text(r.ctename.raw()) { return volatile(w.ctequery)? }
+        }
+    }
+    false
+}
+
+/// A FULL JOIN is less than that if the row is surely on one side, or on both. Postgres's planner does the same.
+/// `settled` gets the joins that changed, and the tables whose columns such a join can still make NULL.
+fn settle(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, surely: [i32], mut settled: Vec<(i32, Vec<i32>)>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if n.read().r#type != pgsys.T_JoinExpr { return }
+    let at: std.ffi.MutPtr<pgsys.JoinExpr> = to(n)
+    let j = at.read()
+    settle(j.larg, q, surely, mut settled)?
+    settle(j.rarg, q, surely, mut settled)?
+    if j.jointype != pgsys.JOIN_FULL { return }
+    let (left, right) = (any_in(tables(j.larg), surely), any_in(tables(j.rarg), surely))
+    if !left && !right { return }
+    let now = if left && right { pgsys.JOIN_INNER } else if left { pgsys.JOIN_LEFT } else { pgsys.JOIN_RIGHT }
+    settled.push((j.rtindex, if left && right { [] } else if left { tables(j.rarg) } else { tables(j.larg) }))
+    pgsys.JoinExpr.jointype(at).write(now)
+    pgsys.RangeTblEntry.jointype(entry(q, j.rtindex)?).write(now)
+}
+@pg.only(max: 15)
+fn not_nulled(n: std.ffi.MutPtr<pgsys.Node>, join: i32, except: [i32]) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { n }
+@pg.only(min: 16)
+fn not_nulled(n: std.ffi.MutPtr<pgsys.Node>, join: i32, except: [i32]) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let still: std.ffi.MutPtr<pgsys.Bitmapset> = std.ffi.MutPtr.null()
+    for t in except { still = pgsys.bms_add_member(still, t)? }
+    pgsys.remove_nulling_relids(n, pgsys.bms_make_singleton(join)?, still)?
+}
+@pg.only(max: 15)
+fn flattened(q: std.ffi.MutPtr<pgsys.Query>, n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { if n.is_null() { n } else { pgsys.flatten_join_alias_vars(q, n)? } }
+@pg.only(min: 16)
+fn flattened(q: std.ffi.MutPtr<pgsys.Query>, n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { if n.is_null() { n } else { pgsys.flatten_join_alias_vars(std.ffi.MutPtr.null(), q, n)? } }
+
+/// Inner joins lose their conditions, which become steps. An outer join stays, with its condition. Only the side whose rows it keeps is looked into.
+fn take_apart(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, mut shape: Shape) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if n.read().r#type == pgsys.T_RangeTblRef { shape.leaves.push(table_of(n)); return }
+    let at: std.ffi.MutPtr<pgsys.JoinExpr> = std.ffi.MutPtr.from_raw(n.raw())
+    let j = at.read()
+    if j.jointype == pgsys.JOIN_INNER {
+        take_apart(j.larg, q, mut shape)?
+        take_apart(j.rarg, q, mut shape)?
+        lift(j.quals, q, mut shape)?
+        pgsys.JoinExpr.quals(at).write(std.ffi.MutPtr.null())
+        return
+    }
+    if j.jointype == pgsys.JOIN_FULL {
+        // The row can be on either side, so it stays whole.
+        let both = tables(n)
+        add(mut shape.leaves, both)
+        shape.groups.push(both)
+        return
+    }
+    let (keeps, fills) = if j.jointype == pgsys.JOIN_LEFT { (j.larg, j.rarg) } else { (j.rarg, j.larg) }
+    take_apart(keeps, q, mut shape)?
+    let filled = tables(fills)
+    let needed: Vec<i32> = []
+    if !j.quals.is_null() { for r in rels(j.quals, q)? { if !filled.contains(r) { needed.push(r) } } }
+    for (t, more) in shape.deps { if filled.contains(t) { for r in more { if !filled.contains(r) { add(mut needed, [r]) } } } }
+    if needed.is_empty() { needed.push(tables(keeps)[0]) }
+    shape.steps.push(Step { node: j.quals, rels: needed, fills: filled, join: j.rtindex, done: false })
+}
+fn lift(quals: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, mut shape: Shape) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if quals.is_null() { return }
+    for c in items(pgsys.make_ands_implicit(std.ffi.MutPtr.from_raw(quals.raw()))?)? {
+        shape.steps.push(Step { node: c, rels: rels(c, q)?, fills: [], join: 0, done: false })
+    }
+}
+fn table_of(n: std.ffi.MutPtr<pgsys.Node>) -> i32 needs { pgsys.Raw } { std.ffi.MutPtr.from_raw<pgsys.RangeTblRef>(n.raw()).read().rtindex }
+fn tables(n: std.ffi.MutPtr<pgsys.Node>) -> Vec<i32> needs { pgsys.Raw } {
+    if n.read().r#type == pgsys.T_RangeTblRef { return [table_of(n)] }
+    let j = std.ffi.MutPtr.from_raw<pgsys.JoinExpr>(n.raw()).read()
+    let all = tables(j.larg)
+    add(mut all, tables(j.rarg))
+    all
+}
+/// The tables that a condition is about.
+fn rels(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>) -> Vec<i32> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    for v in items(pgsys.pull_var_clause(n, 0)?)? {
+        if is_join(q, std.ffi.MutPtr.from_raw<pgsys.Var>(v.raw()).read().varno)? { fail unsupported("a whole row of a join") }
+    }
+    // From 16 on, the outer joins that a column passed are in the set too.
+    let all: Vec<i32> = []
+    for t in members(pgsys.pull_varnos(std.ffi.MutPtr.null(), n)?)? { if !is_join(q, t)? { all.push(t) } }
+    all
+}
+fn members(set: std.ffi.MutPtr<pgsys.Bitmapset>) -> Vec<i32> needs { pgsys.Raw } fails { aorta.Error } {
+    let all: Vec<i32> = []
+    let at = pgsys.bms_next_member(set, -1)?
+    while at >= 0 { all.push(at); at = pgsys.bms_next_member(set, at)? }
+    all
+}
+fn entry(q: std.ffi.MutPtr<pgsys.Query>, i: i32) -> std.ffi.MutPtr<pgsys.RangeTblEntry> needs { pgsys.Raw } fails { aorta.Error } { std.ffi.MutPtr.from_raw(pgsys.list_nth(q.read().rtable, i - 1)?.raw()) }
+fn is_join(q: std.ffi.MutPtr<pgsys.Query>, i: i32) -> bool needs { pgsys.Raw } fails { aorta.Error } { entry(q, i)?.read().rtekind == pgsys.RTE_JOIN }
+
+fn add(mut to: Vec<i32>, more: [i32]) { for x in more { if !to.contains(x) { to.push(x) } } }
+fn has(xs: [i32], y: i32) -> bool { for x in xs { if x == y { return true } }; false }
+fn named(xs: [(u64, str)], y: view str) -> bool { for x in xs { if x.1 == y { return true } }; false }
+fn all_in(xs: [i32], of: [i32]) -> bool { for x in xs { if !has(of, x) { return false } }; true }
+fn any_in(xs: [i32], of: [i32]) -> bool { for x in xs { if has(of, x) { return true } }; false }
+
+/// What to look at next: first what needs no other table, then what connects one. A table that an outer join adds waits for the join.
+fn next(shape: Shape, have: [i32], gone: [i32]) -> Option<u64> {
+    let known: Vec<i32> = []
+    add(mut known, have)
+    add(mut known, gone)
+    let waits: Vec<i32> = []
+    for s in shape.steps { if !s.done { add(mut waits, s.fills) } }
+    for i in 0..shape.steps.len() { let s = shape.steps[i]; if !s.done && all_in(s.rels, known) { return .Some(i) } }
+    for i in 0..shape.steps.len() { let s = shape.steps[i];
+        if s.done || s.join != 0 || !any_in(s.rels, known) { continue }
+        let ready = true
+        for r in s.rels { if waits.contains(r) && !known.contains(r) { ready = false } }
+        if ready { return .Some(i) }
+    }
+    .None
+}
+
+/// The query with only these tables and conditions, which gives `targets`.
+fn built(base: std.ffi.MutPtr<pgsys.Query>, have: [i32], conditions: [std.ffi.MutPtr<pgsys.Node>], targets: [std.ffi.MutPtr<pgsys.Node>]) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let q = copy(base)?
+    let from: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for item in items(q.read().jointree.read().fromlist)? { match pruned(item, q, have)? { .Some(n) => from.push(n), .None => {} } }
+    pgsys.FromExpr.fromlist(q.read().jointree).write(listed(from)?)
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for c in conditions { all.push(copy(c)?) }
+    pgsys.FromExpr.quals(q.read().jointree).write(std.ffi.MutPtr.from_raw(pgsys.make_ands_explicit(listed(all)?)?.raw()))
+    let list: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for t in targets { list.push(std.ffi.MutPtr.from_raw(pgsys.makeTargetEntry(std.ffi.MutPtr.from_raw(copy(t)?.raw()), (list.len() + 1).to_i16(), std.ffi.MutPtr.null(), false)?.raw())) }
+    pgsys.Query.targetList(q).write(listed(list)?)
+    // The condition for the row can have a subquery where the query has none.
+    pgsys.Query.hasSubLinks(q).write(true)
+    pgsys.Query.setOperations(q).write(std.ffi.MutPtr.null())
+    no_end(q)
+    no_windows(q)
+    pgsys.Query.hasAggs(q).write(false)
+    pgsys.Query.groupClause(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.groupingSets(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.havingQual(q).write(std.ffi.MutPtr.null())
+    q
+}
+fn pruned(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, have: [i32]) -> Option<std.ffi.MutPtr<pgsys.Node>> needs { pgsys.Raw } fails { aorta.Error } {
+    if n.read().r#type == pgsys.T_RangeTblRef { return if has(have, table_of(n)) { .Some(n) } else { .None } }
+    let at: std.ffi.MutPtr<pgsys.JoinExpr> = std.ffi.MutPtr.from_raw(n.raw())
+    let j = at.read()
+    if j.jointype == pgsys.JOIN_FULL && any_in(tables(n), have) { return .Some(n) }
+    if j.jointype == pgsys.JOIN_LEFT && any_in(tables(j.rarg), have) {
+        if pruned(j.larg, q, have)? is .Some(l) { pgsys.JoinExpr.larg(at).write(l) }
+        return .Some(n)
+    }
+    if j.jointype == pgsys.JOIN_RIGHT && any_in(tables(j.larg), have) {
+        if pruned(j.rarg, q, have)? is .Some(r) { pgsys.JoinExpr.rarg(at).write(r) }
+        return .Some(n)
+    }
+    let (l, r) = (pruned(j.larg, q, have)?, pruned(j.rarg, q, have)?)
+    if l is .Some(a) && r is .Some(b) {
+        pgsys.JoinExpr.larg(at).write(a)
+        pgsys.JoinExpr.rarg(at).write(b)
+        return .Some(n)
+    }
+    // The planner looks for every outer join that the list of tables has.
+    pgsys.RangeTblEntry.jointype(entry(q, j.rtindex)?).write(pgsys.JOIN_INNER)
+    if l is .Some(_) { l } else { r }
+}
+
+/// `tableoid` of a table that an outer join adds: NULL if no row fits. A view has none, and then nobody says it.
+fn matched(q: std.ffi.MutPtr<pgsys.Query>, s: Step) -> Option<std.ffi.MutPtr<pgsys.Node>> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if s.fills.len() != 1 { return .None }
+    let t = entry(q, s.fills[0])?.read()
+    if t.rtekind != pgsys.RTE_RELATION || t.relkind == 118 { return .None }     // 'v'
+    let v = pgsys.makeVar(s.fills[0], -6, pgsys.Oid { v: 26 }, -1, pgsys.Oid { v: 0 }, 0)?      // TableOidAttributeNumber, oid
+    nulled_by(v, s.join)?
+    .Some(std.ffi.MutPtr.from_raw(v.raw()))
+}
+@pg.only(max: 15)
+fn nulled_by(v: std.ffi.MutPtr<pgsys.Var>, join: i32) needs { pgsys.Raw } fails { aorta.Error } { }
+@pg.only(min: 16)
+fn nulled_by(v: std.ffi.MutPtr<pgsys.Var>, join: i32) needs { pgsys.Raw } fails { aorta.Error } { pgsys.Var.varnullingrels(v).write(pgsys.bms_make_singleton(join)?) }

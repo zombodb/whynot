@@ -1,0 +1,192 @@
+/// Reading, building and running queries, and saying in words what is in them.
+namespace whynot
+
+/// What a query is read with: the text that it is from, and the values of its parameters, or null.
+@derive(Copy) struct On { source: std.ffi.MutPtr<u8>, params: std.ffi.MutPtr<pgsys.ParamListInfoData> }
+
+fn unsupported(what: view str) -> aorta.Error { aorta.Error.new(pgsys.ERRCODE_FEATURE_NOT_SUPPORTED, "whynot cannot explain $what") }
+
+fn to<B, A>(p: std.ffi.MutPtr<A>) -> std.ffi.MutPtr<B> needs { pgsys.Raw } { std.ffi.MutPtr.from_raw(p.raw()) }
+fn as_a<T>(n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<T> needs { pgsys.Raw } { std.ffi.MutPtr.from_raw(n.raw()) }
+fn c(cx: aorta.Context, s: view str) -> std.ffi.MutPtr<u8> needs { pgsys.Raw, aorta.Mem } fails { aorta.Error } { cx.c_string(s)?.raw() }
+fn volatile(n: std.ffi.MutPtr<pgsys.Node>) -> bool needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { !n.is_null() && pgsys.contain_volatile_functions(n)? }
+
+/// The one SELECT of a text.
+fn the_select(source: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let all = items(pgsys.pg_parse_query(source)?)?
+    if all.len() != 1 { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
+    let one: std.ffi.MutPtr<pgsys.RawStmt> = to(all[0])
+    only_select(one)?
+    one
+}
+fn only_select(one: std.ffi.MutPtr<pgsys.RawStmt>) needs { pgsys.Raw } fails { aorta.Error } {
+    if one.read().stmt.read().r#type != pgsys.T_SelectStmt { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
+}
+fn select_of(raw: std.ffi.MutPtr<pgsys.RawStmt>) -> std.ffi.MutPtr<pgsys.SelectStmt> needs { pgsys.Raw } { to(raw.read().stmt) }
+
+/// Postgres writes into the tree that it analyzes, so it gets a copy.
+fn analyzed(raw: std.ffi.MutPtr<pgsys.RawStmt>, on: On) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let tree = copy(raw)?
+    if on.params.is_null() { return pgsys.parse_analyze_fixedparams(tree, on.source, std.ffi.MutPtr.null(), 0, std.ffi.MutPtr.null())? }
+    let p = on.params.read()
+    // PL/pgSQL finds its variables in this way, and EXECUTE its values.
+    if !p.parserSetup.is_null() { return pgsys.parse_analyze_withcb(tree, on.source, p.parserSetup, p.parserSetupArg, std.ffi.MutPtr.null())? }
+    let types: std.ffi.MutPtr<pgsys.Oid> = to(pgsys.palloc0((p.numParams * 4).to_u64())?)
+    for i in 0..p.numParams { types.write_at(i.to_u64(), pgsys.ParamListInfoData.params(on.params).read_at(i.to_u64()).ptype) }
+    pgsys.parse_analyze_fixedparams(tree, on.source, types, p.numParams, std.ffi.MutPtr.null())?
+}
+
+/// The condition for the row, as Postgres reads it in the place of WHERE: so the names in it are those of the query.
+fn looked_up(cx: aorta.Context, on: On, raw: std.ffi.MutPtr<pgsys.RawStmt>, which: view str) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let other = copy(raw)?
+    let only = select_of(the_select(c(cx, "select where ($which)")?)?)
+    pgsys.SelectStmt.whereClause(select_of(other)).write(only.read().whereClause)
+    analyzed(other, on)?.read().jointree.read().quals
+}
+
+fn copy<T>(x: std.ffi.MutPtr<T>) -> std.ffi.MutPtr<T> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { to(pgsys.copyObjectImpl(to(x))?) }
+
+fn refuse(q: std.ffi.MutPtr<pgsys.Query>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let r = q.read()
+    if r.commandType != pgsys.CMD_SELECT || !r.utilityStmt.is_null() || r.hasModifyingCTE { fail unsupported("a query that writes") }
+}
+/// Takes FOR UPDATE out: we only look. Says whether there was a SKIP LOCKED.
+fn unlocked(s: std.ffi.MutPtr<pgsys.SelectStmt>) -> bool needs { pgsys.Raw } fails { aorta.Error } {
+    let skips = false
+    for l in items(s.read().lockingClause)? { if as_a<pgsys.LockingClause>(l).read().waitPolicy == pgsys.LockWaitSkip { skips = true } }
+    pgsys.SelectStmt.lockingClause(s).write(std.ffi.MutPtr.null())
+    skips
+}
+
+fn items(l: std.ffi.MutPtr<pgsys.List>) -> Vec<std.ffi.MutPtr<pgsys.Node>> needs { pgsys.Raw } fails { aorta.Error } {
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    if l.is_null() { return all }
+    for i in 0..l.read().length { all.push(std.ffi.MutPtr.from_raw(pgsys.list_nth(l, i)?.raw())) }
+    all
+}
+fn listed(all: [std.ffi.MutPtr<pgsys.Node>]) -> std.ffi.MutPtr<pgsys.List> needs { pgsys.Raw } fails { aorta.Error } {
+    let l: std.ffi.MutPtr<pgsys.List> = std.ffi.MutPtr.null()
+    for x in all { l = pgsys.lappend(l, std.ffi.MutPtr.from_raw(x.raw()))? }
+    l
+}
+/// Takes out what comes after the rows are made: ORDER BY, DISTINCT and LIMIT.
+fn no_end(q: std.ffi.MutPtr<pgsys.Query>) needs { pgsys.Raw } {
+    pgsys.Query.sortClause(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.distinctClause(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.hasDistinctOn(q).write(false)
+    no_limit(q)
+}
+fn no_limit(q: std.ffi.MutPtr<pgsys.Query>) needs { pgsys.Raw } {
+    pgsys.Query.limitCount(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.limitOffset(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.limitOption(q).write(pgsys.LIMIT_OPTION_COUNT)
+}
+fn number(n: i64) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { to(pgsys.makeConst(pgsys.Oid { v: 20 }, -1, pgsys.Oid { v: 0 }, 8, pgsys.Int64GetDatum(n), false, true)?) }
+
+/// The parameters that a condition names, by their numbers. PL/pgSQL has numbers of its own, which say nothing to its users.
+fn parameters(cx: aorta.Context, on: On, text: view str) -> Vec<(i32, std.ffi.MutPtr<pgsys.Node>)> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let all: Vec<(i32, std.ffi.MutPtr<pgsys.Node>)> = []
+    if on.params.is_null() || !on.params.read().paramFetch.is_null() { return all }
+    // From the last, so that `$1` is not found in `$12`.
+    let left: str = "$text"
+    for back in 0..on.params.read().numParams {
+        let i = on.params.read().numParams - back
+        if !left.contains("$$$i") { continue }
+        left = "${left.replace("$$$i", "")}"
+        let q = analyzed(the_select(c(cx, "select $$$i as v")?)?, on)?
+        all.push((i, to(as_a<pgsys.TargetEntry>(items(q.read().targetList)?[0]).read().expr)))
+    }
+    all.reverse()
+    all
+}
+
+// ---- asking
+
+struct Tried { row: Option<Vec<Option<str>>>, error: Option<str> }
+/// `first`, for a query that may raise an error. A cancel still ends all.
+fn tried(cx: aorta.Context, on: On, q: std.ffi.MutPtr<pgsys.Query>) -> Tried needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let owner = pgsys.Globals.CurrentResourceOwner().read()
+    let here = pgsys.Globals.CurrentMemoryContext().read()
+    let part = pgapi.Transaction.BeginInternalSubTransaction(.None)?
+    pgsys.Globals.CurrentMemoryContext().write(here)
+    let row: Option<Vec<Option<str>>> = .None
+    let failed: Option<aorta.Error> = try { row = first(cx, on, q)?; .None } catch { e => .Some(e) }
+    let error: Option<str> = .None
+    match failed {
+        .None => try { pgapi.Transaction.ReleaseCurrentSubTransaction(move part)? } catch { e => { pgsys.RollbackAndReleaseCurrentSubTransaction()?; fail e } }
+        .Some(e) => {
+            error = .Some(e.message.clone())
+            pgapi.Transaction.RollbackAndReleaseCurrentSubTransaction(move part)?
+            aorta.recover(e)?
+        }
+    }
+    pgsys.Globals.CurrentMemoryContext().write(here)
+    pgsys.Globals.CurrentResourceOwner().write(owner)
+    Tried { row, error }
+}
+
+/// The first row of a query, as text. It sees what the statement that called us sees.
+fn first(cx: aorta.Context, on: On, q: std.ffi.MutPtr<pgsys.Query>) -> Option<Vec<Option<str>>> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    pgsys.Query.limitCount(q).write(number(1)?)
+    let rewritten: std.ffi.MutPtr<pgsys.Query> = std.ffi.MutPtr.from_raw(pgsys.list_nth(pgsys.pg_rewrite_query(q)?, 0)?.raw())
+    let plan = planned(rewritten, on)?
+    let store = pgsys.tuplestore_begin_heap(false, false, 1024)?
+    let dest = pgsys.CreateTuplestoreDestReceiver()?
+    pgsys.SetTuplestoreDestReceiverParams(dest, store, cx.raw(), false, std.ffi.MutPtr.null(), std.ffi.MutPtr.null())?
+    let run = pgsys.CreateQueryDesc(plan, on.source, pgsys.GetActiveSnapshot()?, std.ffi.MutPtr.null(), dest, on.params, std.ffi.MutPtr.null(), 0)?
+    pgsys.ExecutorStart(run, 0)?
+    execute(run)?
+    let slot = pgsys.MakeSingleTupleTableSlot(run.read().tupDesc, pgsys.Globals.TTSOpsMinimalTuple())?
+    let out: Option<Vec<Option<str>>> = .None
+    if pgsys.tuplestore_gettupleslot(store, true, false, slot)? {
+        pgsys.slot_getallattrs(slot)?
+        let s = slot.read()
+        let row: Vec<Option<str>> = []
+        for t in items(q.read().targetList)? {
+            // A column that only sorts is not in the result.
+            if as_a<pgsys.TargetEntry>(t).read().resjunk { continue }
+            let i = row.len()
+            let typ = pgsys.exprType(std.ffi.MutPtr.from_raw(std.ffi.MutPtr.from_raw<pgsys.TargetEntry>(t.raw()).read().expr.raw()))?
+            let d: Option<pgsys.Datum> = if s.tts_isnull.read_at(i) { .None } else { .Some(s.tts_values.read_at(i)) }
+            row.push(aorta.Any.from_datum(cx, typ, d).text(cx)?.map { move x => x.to_owned() })
+        }
+        out = .Some(row)
+    }
+    pgsys.ExecDropSingleTupleTableSlot(slot)?
+    pgsys.ExecutorFinish(run)?
+    pgsys.ExecutorEnd(run)?
+    pgsys.FreeQueryDesc(run)?
+    pgsys.tuplestore_end(store)?
+    out
+}
+@pg.only(max: 18)
+fn planned(q: std.ffi.MutPtr<pgsys.Query>, on: On) -> std.ffi.MutPtr<pgsys.PlannedStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.pg_plan_query(q, on.source, 0, on.params)? }
+@pg.only(min: 19)
+fn planned(q: std.ffi.MutPtr<pgsys.Query>, on: On) -> std.ffi.MutPtr<pgsys.PlannedStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.pg_plan_query(q, on.source, 0, on.params, std.ffi.MutPtr.null())? }
+@pg.only(max: 17)
+fn execute(run: std.ffi.MutPtr<pgsys.QueryDesc>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.ExecutorRun(run, pgsys.ForwardScanDirection, 0, true)? }
+@pg.only(min: 18)
+fn execute(run: std.ffi.MutPtr<pgsys.QueryDesc>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { pgsys.ExecutorRun(run, pgsys.ForwardScanDirection, 0)? }
+
+// ---- in words
+
+struct Words { context: std.ffi.MutPtr<pgsys.List>, names: std.ffi.MutPtr<pgsys.List> }
+
+fn names(cx: aorta.Context, q: std.ffi.MutPtr<pgsys.Query>) -> Words needs { pgapi.Transaction, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let all: std.ffi.MutPtr<pgsys.Bitmapset> = std.ffi.MutPtr.null()
+    for i in 1..=q.read().rtable.read().length { all = pgsys.bms_add_member(all, i)? }
+    let names = pgsys.select_rtable_names_for_explain(q.read().rtable, all)?
+    let plan: std.ffi.MutPtr<pgsys.PlannedStmt> = cx.zeroed()?
+    pgsys.PlannedStmt.r#type(plan).write(pgsys.T_PlannedStmt)
+    pgsys.PlannedStmt.rtable(plan).write(q.read().rtable)
+    Words { context: pgsys.deparse_context_for_plan_tree(plan, names)?, names }
+}
+fn Words.of(w: Words, n: std.ffi.MutPtr<pgsys.Node>) -> str needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let s = aorta.c_text(pgsys.deparse_expression(n, w.context, true, false)?.raw())
+    if s.starts_with("(") && s.ends_with(")") && n.read().r#type == pgsys.T_OpExpr { s[1..s.len() - 1].clone() } else { s }
+}
+fn Words.table(w: Words, i: i32) -> str needs { pgsys.Raw } fails { aorta.Error } {
+    aorta.c_text(pgsys.list_nth(w.names, i - 1)?.raw())
+}
+
+fn groups_of(q: std.ffi.MutPtr<pgsys.Query>) -> bool needs { pgsys.Raw } { let r = q.read(); r.hasAggs || !r.groupClause.is_null() || !r.groupingSets.is_null() || !r.havingQual.is_null() }

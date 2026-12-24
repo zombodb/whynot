@@ -1,0 +1,190 @@
+/// UNION, INTERSECT and EXCEPT. Each SELECT that has the row is explained, and then what is done with its result.
+namespace whynot
+
+/// One SELECT of several. `path` goes from the outermost operation to it, and says whether it is on the left of each.
+struct Leaf { select: std.ffi.MutPtr<pgsys.SelectStmt>, path: Vec<(std.ffi.MutPtr<pgsys.SelectStmt>, bool)> }
+
+fn leaves(s: std.ffi.MutPtr<pgsys.SelectStmt>, path: Vec<(std.ffi.MutPtr<pgsys.SelectStmt>, bool)>, mut all: Vec<Leaf>) needs { pgsys.Raw } {
+    if s.read().op == pgsys.SETOP_NONE { all.push(Leaf { select: s, path: path.clone() }); return }
+    let left = path.clone()
+    left.push((s, true))
+    leaves(s.read().larg, left, mut all)
+    let right = path.clone()
+    right.push((s, false))
+    leaves(s.read().rarg, right, mut all)
+}
+
+fn sets(cx: aorta.Context, on: On, raw: std.ffi.MutPtr<pgsys.RawStmt>, which: view str) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    refuse(analyzed(raw, on)?)?
+    let all: Vec<Leaf> = []
+    leaves(select_of(raw), [], mut all)
+    let out: Vec<Finding> = []
+    let wrong: Option<(i32, str)> = .None
+    let any = false
+    for i in 0..all.len() {
+        let leaf = all[i]
+        if !leaf.select.read().valuesLists.is_null() { continue }
+        // Alone, it still needs the WITH that was around it.
+        let with: std.ffi.MutPtr<pgsys.WithClause> = std.ffi.MutPtr.null()
+        for (s, _) in leaf.path { with = both(with, s.read().withClause)? }
+        let alone = copy(raw)?
+        let its = copy(leaf.select)?
+        pgsys.SelectStmt.withClause(its).write(both(with, its.read().withClause)?)
+        pgsys.RawStmt.stmt(alone).write(to(its))
+        match unknown_name(cx, on, alone, which)? { .Some(e) => { wrong = .Some(e); continue }, .None => {} }
+        any = true
+
+        let mine = one(cx, on, alone, which, " in SELECT ${i + 1} of ${all.len()}")?
+        let absent = mine[0].verdict == .Absent
+        let steps = leaf.path.len()
+        for n in 0..steps {
+            if absent { break }
+            let (s, left) = leaf.path[steps - 1 - n]
+            let r = s.read()
+            if r.op != pgsys.SETOP_UNION {
+                let text = "${if r.op == pgsys.SETOP_INTERSECT { "INTERSECT" } else { "EXCEPT" }}${if r.all { " ALL" } else { "" }}"
+                if stopped(mine) { mine.push(Finding { condition: text, verdict: .Unknown, because: NOT_SO_FAR.clone() }) }
+                else if r.op == pgsys.SETOP_EXCEPT && !left { mine.push(Finding { condition: text, verdict: .Lost, because: "it is on the side that is taken away" }) }
+                else { mine.push(member(cx, on, alone, with, which, s, text)?) }
+            }
+            if !r.limitCount.is_null() || !r.limitOffset.is_null() { output(cx, on, analyzed(marked_set(cx, on, alone, with, which, s, leaf.select)?, on)?, mut mine)? }
+        }
+        for f in mine { out.push(Finding { condition: f.condition.clone(), verdict: f.verdict, because: f.because.clone() }) }
+    }
+    if !any {
+        match wrong { .Some(e) => fail aorta.Error.new(e.0, e.1), .None => fail aorta.Error.new(pgsys.ERRCODE_INVALID_PARAMETER_VALUE, "the condition for the row names no table of the query") }
+    }
+    out
+}
+
+/// The names of both. Those of `inner` come later, so they can use the others.
+fn both(outer: std.ffi.MutPtr<pgsys.WithClause>, inner: std.ffi.MutPtr<pgsys.WithClause>) -> std.ffi.MutPtr<pgsys.WithClause> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if outer.is_null() { return if inner.is_null() { inner } else { copy(inner)? } }
+    let new = copy(outer)?
+    if inner.is_null() { return new }
+    let list = items(new.read().ctes)?
+    for w in items(inner.read().ctes)? { list.push(copy(w)?) }
+    pgsys.WithClause.ctes(new).write(listed(list)?)
+    if inner.read().recursive { pgsys.WithClause.recursive(new).write(true) }
+    new
+}
+
+/// The error, if a name in the condition for the row is not one of this SELECT.
+fn unknown_name(cx: aorta.Context, on: On, raw: std.ffi.MutPtr<pgsys.RawStmt>, which: view str) -> Option<(i32, str)> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let owner = pgsys.Globals.CurrentResourceOwner().read()
+    let here = pgsys.Globals.CurrentMemoryContext().read()
+    let part = pgapi.Transaction.BeginInternalSubTransaction(.None)?
+    pgsys.Globals.CurrentMemoryContext().write(here)
+    let failed: Option<aorta.Error> = try { looked_up(cx, on, raw, which)?; .None } catch { e => .Some(e) }
+    let wrong: Option<(i32, str)> = .None
+    match failed {
+        .None => try { pgapi.Transaction.ReleaseCurrentSubTransaction(move part)? } catch { e => { pgsys.RollbackAndReleaseCurrentSubTransaction()?; fail e } }
+        .Some(e) => {
+            pgapi.Transaction.RollbackAndReleaseCurrentSubTransaction(move part)?
+            if e.state != pgsys.ERRCODE_UNDEFINED_COLUMN && e.state != pgsys.ERRCODE_UNDEFINED_TABLE { fail e }
+            wrong = .Some((e.state, e.message.clone()))
+            aorta.recover(e)?
+        }
+    }
+    pgsys.Globals.CurrentMemoryContext().write(here)
+    pgsys.Globals.CurrentResourceOwner().write(owner)
+    wrong
+}
+
+/// What the row gives in its own SELECT, as columns c1, c2 and so on.
+struct Gives { select: std.ffi.MutPtr<pgsys.SelectStmt>, columns: str, count: u64 }
+fn gives(cx: aorta.Context, on: On, alone: std.ffi.MutPtr<pgsys.RawStmt>, which: view str) -> Gives needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let tree = analyzed(alone, on)?
+    let q = tree.read()
+    let columns: Vec<str> = []
+    for t in items(q.targetList)? { if !as_a<pgsys.TargetEntry>(t).read().resjunk { columns.push("c${columns.len() + 1}") } }
+    let its = marked(cx, alone, which, groups_of(tree))?
+    let _ = unlocked(select_of(its))?
+    // The mark makes equal rows different, so they would count twice in a LIMIT.
+    if !q.distinctClause.is_null() && !q.hasDistinctOn { bare(select_of(its)) }
+    let count = columns.len()
+    let list = std.text.join(columns, ", ")
+    let select = select_of(the_select(c(cx, "select $list from (select 1) q($list, m) where m")?)?)
+    pgsys.RangeSubselect.subquery(to(items(select.read().fromClause)?[0])).write(to(select_of(its)))
+    Gives { select, columns: list, count }
+}
+/// Takes ORDER BY and LIMIT off.
+fn bare(s: std.ffi.MutPtr<pgsys.SelectStmt>) needs { pgsys.Raw } {
+    pgsys.SelectStmt.sortClause(s).write(std.ffi.MutPtr.null())
+    pgsys.SelectStmt.limitCount(s).write(std.ffi.MutPtr.null())
+    pgsys.SelectStmt.limitOffset(s).write(std.ffi.MutPtr.null())
+    pgsys.SelectStmt.limitOption(s).write(pgsys.LIMIT_OPTION_COUNT)
+}
+/// A statement that has `whynot_row`, with what the row gives, and the names that were around the operation.
+fn with_row(cx: aorta.Context, text: view str, with: std.ffi.MutPtr<pgsys.WithClause>, row: std.ffi.MutPtr<pgsys.SelectStmt>) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let new = the_select(c(cx, "with whynot_row as materialized (select 1) $text")?)?
+    let ours = select_of(new).read().withClause
+    pgsys.CommonTableExpr.ctequery(to(items(ours.read().ctes)?[0])).write(to(row))
+    pgsys.SelectStmt.withClause(select_of(new)).write(both(with, ours)?)
+    new
+}
+
+/// Whether what the row gives is in the result of INTERSECT or EXCEPT.
+fn member(cx: aorta.Context, on: On, alone: std.ffi.MutPtr<pgsys.RawStmt>, with: std.ffi.MutPtr<pgsys.WithClause>, which: view str, s: std.ffi.MutPtr<pgsys.SelectStmt>, move text: str) -> Finding needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let row = gives(cx, on, alone, which)?
+    let ask = with_row(cx, "select ${row.columns} from whynot_row intersect select 1", with, row.select)?
+    let all = copy(s)?
+    bare(all)
+    pgsys.SelectStmt.withClause(all).write(std.ffi.MutPtr.null())
+    pgsys.SelectStmt.rarg(select_of(ask)).write(all)
+    let q = analyzed(ask, on)?
+    if volatile(to(q))? { return Finding { condition: text, verdict: .Unknown, because: NOT_AGAIN.clone() } }
+    if first(cx, on, q)? is .Some(_) { return Finding { condition: text, verdict: .Kept, because: "" } }
+    let is: Vec<str> = []
+    match first(cx, on, analyzed(with_row(cx, "select ${row.columns} from whynot_row", with, row.select)?, on)?)? {
+        .Some(values) => for v in values { is.push(match v { .Some(x) => x.clone(), .None => "NULL" }) }
+        .None => {}
+    }
+    let values = std.text.join(is, ", ")
+    Finding { condition: text, verdict: .Lost, because: if s.read().op == pgsys.SETOP_INTERSECT { "the other side does not have ($values)" } else { "the other side has ($values) too" } }
+}
+
+/// A set operation as a query with a mark on the row, for its LIMIT.
+fn marked_set(cx: aorta.Context, on: On, alone: std.ffi.MutPtr<pgsys.RawStmt>, with: std.ffi.MutPtr<pgsys.WithClause>, which: view str, s: std.ffi.MutPtr<pgsys.SelectStmt>, leaf: std.ffi.MutPtr<pgsys.SelectStmt>) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    // With UNION ALL alone, each SELECT can mark its own rows.
+    if only_adds(s, leaf)? {
+        let new = copy(alone)?
+        let all = branded(cx, s, leaf, which, groups_of(analyzed(alone, on)?))?
+        pgsys.SelectStmt.withClause(all).write(with)
+        pgsys.RawStmt.stmt(new).write(to(all))
+        return new
+    }
+    // Else a row is known by its values, since equal ones have become one.
+    let row = gives(cx, on, alone, which)?
+    let new = with_row(cx, "select q.*, exists (select ${row.columns} from whynot_row intersect select q.*) as $MARK from (select 1) q", with, row.select)?
+    let r = s.read()
+    let all = copy(s)?
+    bare(all)
+    pgsys.SelectStmt.withClause(all).write(std.ffi.MutPtr.null())
+    let at = select_of(new)
+    pgsys.RangeSubselect.subquery(to(items(at.read().fromClause)?[0])).write(to(all))
+    pgsys.SelectStmt.sortClause(at).write(r.sortClause)
+    pgsys.SelectStmt.limitCount(at).write(r.limitCount)
+    pgsys.SelectStmt.limitOffset(at).write(r.limitOffset)
+    pgsys.SelectStmt.limitOption(at).write(r.limitOption)
+    new
+}
+fn only_adds(s: std.ffi.MutPtr<pgsys.SelectStmt>, leaf: std.ffi.MutPtr<pgsys.SelectStmt>) -> bool needs { pgsys.Raw } fails { aorta.Error } {
+    let r = s.read()
+    if r.op == pgsys.SETOP_NONE { return r.valuesLists.is_null() && (s.raw() != leaf.raw() || r.distinctClause.is_null()) }
+    r.op == pgsys.SETOP_UNION && r.all && only_adds(r.larg, leaf)? && only_adds(r.rarg, leaf)?
+}
+fn branded(cx: aorta.Context, s: std.ffi.MutPtr<pgsys.SelectStmt>, leaf: std.ffi.MutPtr<pgsys.SelectStmt>, which: view str, in_groups: bool) -> std.ffi.MutPtr<pgsys.SelectStmt> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let new = copy(s)?
+    let r = s.read()
+    if r.op != pgsys.SETOP_NONE {
+        pgsys.SelectStmt.larg(new).write(branded(cx, r.larg, leaf, which, in_groups)?)
+        pgsys.SelectStmt.rarg(new).write(branded(cx, r.rarg, leaf, which, in_groups)?)
+        return new
+    }
+    let mark = if s.raw() != leaf.raw() { "false" } else if in_groups { "pg_catalog.bool_or($which)" } else { "($which)" }
+    let ask = select_of(the_select(c(cx, "select $mark as $MARK")?)?)
+    pgsys.SelectStmt.targetList(new).write(pgsys.lappend(r.targetList, to(items(ask.read().targetList)?[0]))?)
+    let _ = unlocked(new)?
+    new
+}
