@@ -7,6 +7,9 @@ schema = "whynot"
 relocatable = false
 
 [postgres]
-# To add a major, such as 17: aorta init 17, then put 17 in this list.
-versions = [15, 18, 19]
+versions = [15, 16, 17, 18, 19]
 default = 18
+
+[run]
+# EXPLAIN knows WHYNOT once the library is loaded, which the first call of whynot.row would do as well.
+conf = { session_preload_libraries = "whynot" }

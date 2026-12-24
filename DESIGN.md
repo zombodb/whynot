@@ -2,9 +2,9 @@
 
 Ask Postgres why a row is not in your result.
 
-Draft of 2026-12-24. The first step, the proof, is done: `whynot.row` works for joins, outer joins, `WHERE`, subqueries in conditions and views on Postgres 15, 18 and 19. The rest is a plan.
+Draft of 2026-12-24. `whynot.row` and `EXPLAIN (WHYNOT ..)` work for joins, outer joins, `WHERE`, subqueries in conditions, views, `GROUP BY`, `HAVING` and aggregates, on Postgres 15 to 19. The rest is a plan.
 
-**`EXPLAIN (WHYNOT '..')` is where this should end up.** A function that takes a query as text is a little unnatural, and is only the first way in. So the engine works on Postgres's tree of a query, which both can give it.
+**`EXPLAIN (WHYNOT '..')` is the way in for people.** A function that takes a query as text is a little unnatural, but its rows can be used in SQL. Both give the same engine Postgres's tree of the query.
 
 ## What users can ask
 
@@ -84,7 +84,7 @@ Reads the query and the catalogs, and runs nothing: a `LEFT JOIN` undone by `WHE
 
 ### Types and settings
 
-- `whynot.verdict`, an enum: `found`, `kept`, `lost`, `absent`, `unknown`. **`unknown` is an honest answer**, given with its reason, and never a guess.
+- `whynot.verdict`, an enum: `found`, `absent`, `kept`, `lost`, `ignored`, `unknown`. `ignored` is for an aggregate that makes nothing of the row. **`unknown` is an honest answer**, given with its reason, and never a guess.
 - `whynot.step`, a composite type, so results can be stored and compared.
 - `whynot.max_rows` and `whynot.timeout` bound the work.
 
@@ -106,21 +106,33 @@ It works on the tree, not on text, so names, views, operators and casts mean wha
 
 The condition of an inner join is a step like any other. If no row of a table fits, all that is said of that table later is `unknown`: it is about a row that is not there. An outer join stays whole, loses no row, and tells whether a row fitted. Its nullable side is not looked into. `FULL JOIN` is refused so far.
 
-### 3. Row-level security
+### 3. Groups
+
+`which` names a row of the tables, and the question is whether it is in a group of the result. `bool_or(which)` in `HAVING` says whether a group has the row. With that as the first condition, those of `HAVING` are added one at a time, as those of `WHERE` are. Postgres does the grouping, so `ROLLUP` and `GROUPING SETS` need nothing of their own.
+
+Then each aggregate: `ignored` if its `FILTER` is not true for the row, or if it leaves out NULLs and gets one. That does not take the row out of the group, so it is not `lost`. The catalog says it for strict transition functions. A few of Postgres's own, such as `sum(numeric)`, are not strict and leave out NULLs themselves; those are listed in the code by name. For an aggregate of somebody else that does so, we only say that it got a NULL.
+
+If a join gives the row more than once, it can be in several groups. One in which all goes well is preferred.
+
+### 4. Row-level security
 
 Postgres adds policies while it rewrites a query. Comparing the tree before and after shows which conditions are policies.
 
 **"Hidden from you" and "does not exist" must look the same to a user whom the policy applies to.** Otherwise this extension is a hole in the policy. Only a user who bypasses the policies gets the difference.
 
-### 4. Row versions
+### 5. Row versions
 
 `whynot.tuple` scans the heap with `SnapshotAny`, which sees every version, then asks the transaction log about `xmin` and `xmax`. Subtransactions, row locks and MultiXacts need care: an `xmax` often means "locked", not "deleted". Owners of the table without applicable policies, and superusers, only.
 
-### 5. The real plan
+### 6. EXPLAIN
 
-On 18 and later, an extension can add an option to `EXPLAIN`. On 15 to 17 a hook on utility commands could take our option out before Postgres refuses it, since the grammar allows any name there. That has not been tried. The verdicts from step 1 are placed on the plan nodes that apply each condition. Some have no single node, because the planner merged or removed them, and those are listed below the plan.
+The grammar takes any name as an option of `EXPLAIN`, and `EXPLAIN` refuses the ones that it does not know. So a hook on utility commands takes ours out before, on every major. What it asks travels in `utilityStmt` of the query, which a `SELECT` does not use. A second hook, on the explaining of one query, reads it there and puts the answer below the plan. In JSON, YAML and XML it is a second element beside the plan.
 
-### 6. Remembering the last query
+Before 17, whoever has the second hook does all that Postgres does without it, for every `EXPLAIN` of the session. That is a copy of a few lines of `explain.c`, and a test holds it to them.
+
+Still to do: to put the verdicts on the nodes of the plan that apply each condition, with the hook for nodes that 18 has. Some conditions have no single node, because the planner merged or removed them, and stay below the plan.
+
+### 7. Remembering the last query
 
 A hook on `ExecutorStart` keeps the text and parameters in the memory of the session. It skips queries inside functions, and whynot's own.
 
@@ -147,12 +159,12 @@ Not used: shared memory, workers, index access methods, aggregates. Nothing here
 ## Order of work
 
 1. **Proof: done.** `row` for joins, outer joins, `WHERE`, `NOT IN` and views.
-2. `EXPLAIN (WHYNOT ..)`, first with the verdicts below the plan, on all majors. Then `last`.
+2. **Done:** `EXPLAIN (WHYNOT ..)`, with the verdicts below the plan, on all majors. `GROUP BY`, `HAVING` and aggregates. Next: `last`.
 3. `tuple`. It stands alone and could go in parallel.
 4. `empty`, `near`, `traps`.
 5. Policies by name, and the verdicts on the nodes of the plan.
-6. `GROUP BY` and `HAVING`, `LIMIT` ("it was row 14 of 10"), `UNION`, `why`, `differ`.
+6. `LIMIT` ("it was row 14 of 10"), `UNION`, `why`, `differ`.
 
 Recursive queries stay `unknown`.
 
-**How we know it is right:** the test `it_agrees_with_postgres` asks about each of 60 rows in 33 shapes of query, over random tables full of NULLs. Something must be lost exactly when Postgres leaves the row out. The shapes are written by hand; making them at random too is still to do, and so is a test that the row comes back without the lost conditions.
+**How we know it is right:** two tests ask about each of 60 rows in 33 shapes of query without groups and 16 with them, over random tables full of NULLs. Something must be lost exactly when Postgres leaves the row out. The shapes are written by hand; making them at random too is still to do, and so is a test that the row comes back without the lost conditions.

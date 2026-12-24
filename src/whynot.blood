@@ -4,14 +4,17 @@
 /// One that makes that impossible is lost, and is left out from then on. So if the row is in the result, nothing is lost, and if it is not, something is.
 namespace whynot
 
-/// What became of the row at a condition.
+/// What became of the row at a condition. `Ignored` is for an aggregate that makes nothing of it.
 @pg.enum
-@derive(Copy, Eq, Show) pub enum Verdict { Found, Absent, Kept, Lost, Unknown }
+@derive(Copy, Eq, Show) pub enum Verdict { Found, Absent, Kept, Lost, Ignored, Unknown }
 
 /// Why a row is not in the result of a query. `which` says which row, as a condition in the names of the query: `o.id = 42`.
 @pg.fn(name: "row", returns_table: "step, condition, verdict, because", stable)
 pub fn why_not(cx: aorta.Context, query: view str, which: view str, row: (i32, str, Verdict, str) -> () fails E) needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error, E } {
-    let found = cx.enter() { explain(cx, query, which)? }?
+    let found = cx.enter() {
+        let source: std.ffi.MutPtr<u8> = cx.c_string(query)?.raw()
+        explain(cx, the_select(source)?, source, which)?
+    }?
     let n: i32 = 0
     for f in found { n += 1; row(n, f.condition.clone(), f.verdict, f.because.clone())? }
 }
@@ -25,9 +28,7 @@ struct Step { node: std.ffi.MutPtr<pgsys.Node>, rels: Vec<i32>, fills: Vec<i32>,
 /// The parts of FROM and WHERE. `leaves` are the tables that inner joins connect.
 struct Shape { steps: Vec<Step>, leaves: Vec<i32> }
 
-fn explain(cx: aorta.Context, query: view str, which: view str) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
-    let source: std.ffi.MutPtr<u8> = cx.c_string(query)?.raw()
-    let raw = the_select(source)?
+fn explain(cx: aorta.Context, raw: std.ffi.MutPtr<pgsys.RawStmt>, source: std.ffi.MutPtr<u8>, which: view str) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
     let base = analyzed(raw, source)?
     refuse(base)?
     // The same query with `which` as its WHERE: so Postgres resolves the names in it, to the same tables.
@@ -147,8 +148,304 @@ fn explain(cx: aorta.Context, query: view str, which: view str) -> Vec<Finding> 
             match value { .Some(v) => if row[v] is .Some(_) { facts } else { "it is NULL, which is not true: $facts" }, .None => "no row fits: $facts" }
         }
     }
+    let b = base.read()
+    if b.hasAggs || !b.groupClause.is_null() || !b.groupingSets.is_null() || !b.havingQual.is_null() {
+        let counted = true
+        for f in out { if f.verdict == .Lost || f.verdict == .Unknown { counted = false } }
+        for f in grouped(cx, raw, source, which, base, have, kept, counted)? { out.push(Finding { condition: f.condition.clone(), verdict: f.verdict, because: f.because.clone() }) }
+    }
     out
 }
+
+// ---- groups
+
+/// What becomes of the row in GROUP BY, HAVING and the aggregates. `bool_or(which)` in HAVING says whether the row is in a group,
+/// so the conditions of HAVING are added one at a time, as those of WHERE are.
+fn grouped(cx: aorta.Context, raw: std.ffi.MutPtr<pgsys.RawStmt>, source: std.ffi.MutPtr<u8>, which: view str, base: std.ffi.MutPtr<pgsys.Query>, have: [i32], kept: [std.ffi.MutPtr<pgsys.Node>], counted: bool) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let other: std.ffi.MutPtr<pgsys.RawStmt> = copy(raw)?
+    let at: std.ffi.MutPtr<pgsys.SelectStmt> = std.ffi.MutPtr.from_raw(other.read().stmt.raw())
+    let text = c(cx, "select having pg_catalog.bool_or($which)")?
+    let ours = std.ffi.MutPtr.from_raw<pgsys.SelectStmt>(the_select(text)?.read().stmt.raw()).read().havingClause
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = [ours]
+    let theirs = at.read().havingClause
+    if !theirs.is_null() { for h in items(pgsys.make_ands_implicit(std.ffi.MutPtr.from_raw(theirs.raw()))?)? { all.push(h) } }
+    pgsys.SelectStmt.havingClause(at).write(std.ffi.MutPtr.from_raw(pgsys.make_ands_explicit(listed(all)?)?.raw()))
+    let q = analyzed(other, source)?
+    let words = names(cx, q)?
+
+    // The columns of GROUP BY stay, since it refers to them.
+    let keys: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let of: Vec<str> = []
+    for g in items(q.read().groupClause)? {
+        let sort = std.ffi.MutPtr.from_raw<pgsys.SortGroupClause>(g.raw()).read().tleSortGroupRef
+        for t in items(q.read().targetList)? {
+            let e: std.ffi.MutPtr<pgsys.TargetEntry> = std.ffi.MutPtr.from_raw(t.raw())
+            if e.read().ressortgroupref == sort { keys.push(t); of.push(words.of(flat(q, std.ffi.MutPtr.from_raw(e.read().expr.raw()))?)?) }
+        }
+    }
+    let label = if of.is_empty() { "all rows in one group" } else { "GROUP BY ${std.text.join(of.clone(), ", ")}" }
+    let out: Vec<Finding> = []
+    if !counted {
+        out.push(Finding { condition: label, verdict: .Unknown, because: "the row does not get as far as this, so no group and no aggregate has it" })
+        return out
+    }
+    let conditions = items(pgsys.make_ands_implicit(std.ffi.MutPtr.from_raw(q.read().havingQual.raw()))?)?
+    let holds: Vec<std.ffi.MutPtr<pgsys.Node>> = [conditions[0]]
+    let verdicts: Vec<Verdict> = []
+    for i in 1..conditions.len() {
+        let with = holds.clone()
+        with.push(conditions[i])
+        if first(cx, with_groups(q, keys, with, [])?, source)? is .Some(_) { holds = with; verdicts.push(.Kept) } else { verdicts.push(.Lost) }
+    }
+    // One group that has the row, and what it has in it.
+    let targets: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let reads: Vec<(u64, Vec<(u64, str)>)> = []
+    for i in 1..conditions.len() {
+        let value = keys.len() + targets.len()
+        targets.push(conditions[i])
+        let vars: Vec<(u64, str)> = []
+        for v in items(pgsys.pull_var_clause(conditions[i], AGGREGATES_THEMSELVES)?)? {
+            let name = words.of(flat(q, v)?)?
+            if named(vars, name) { continue }
+            vars.push((keys.len() + targets.len(), name))
+            targets.push(v)
+        }
+        reads.push((value, vars))
+    }
+    let .Some(row) = first(cx, with_groups(q, keys, holds, targets)?, source)? else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row is in no group") }
+    let group: Vec<(u64, str)> = []
+    for i in 0..of.len() { group.push((i, of[i].clone())) }
+    out.push(Finding { condition: label, verdict: .Kept, because: facts_of(row, group) })
+    for i in 0..reads.len() {
+        let (value, vars) = reads[i]
+        let facts = facts_of(row, vars)
+        let because = if verdicts[i] == .Lost && row[value] is .None { "it is NULL, which is not true: $facts" } else { facts }
+        out.push(Finding { condition: "HAVING ${words.of(flat(q, conditions[i + 1])?)?}", verdict: verdicts[i], because })
+    }
+    for f in aggregates(cx, source, base, have, kept)? { out.push(Finding { condition: f.condition.clone(), verdict: f.verdict, because: f.because.clone() }) }
+    out
+}
+
+/// What each aggregate makes of the row: nothing, if its FILTER does not hold, or if it leaves out NULLs and gets one.
+fn aggregates(cx: aorta.Context, source: std.ffi.MutPtr<u8>, base: std.ffi.MutPtr<pgsys.Query>, have: [i32], kept: [std.ffi.MutPtr<pgsys.Node>]) -> Vec<Finding> needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let words = names(cx, base)?
+    let out: Vec<Finding> = []
+    let targets: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    let reads: Vec<(str, bool, Option<u64>, Vec<(u64, str)>)> = []
+    let found = items(pgsys.pull_var_clause(std.ffi.MutPtr.from_raw(base.read().targetList.raw()), AGGREGATES_THEMSELVES)?)?
+    if !base.read().havingQual.is_null() { for h in items(pgsys.pull_var_clause(base.read().havingQual, AGGREGATES_THEMSELVES)?)? { found.push(h) } }
+    for n in found {
+        if n.read().r#type != pgsys.T_Aggref { continue }
+        let a = std.ffi.MutPtr.from_raw<pgsys.Aggref>(n.raw()).read()
+        let text = words.of(n)?
+        let seen = false
+        for r in reads { if r.0 == text { seen = true } }
+        if seen || a.aggkind != 110 { continue }        // 'n': an ordinary one
+        let filter: Option<u64> = .None
+        if !a.aggfilter.is_null() { filter = .Some(targets.len()); targets.push(std.ffi.MutPtr.from_raw(a.aggfilter.raw())) }
+        let gets: Vec<(u64, str)> = []
+        for t in items(a.args)? {
+            let e = std.ffi.MutPtr.from_raw<pgsys.TargetEntry>(t.raw()).read()
+            if e.resjunk { continue }
+            let x: std.ffi.MutPtr<pgsys.Node> = std.ffi.MutPtr.from_raw(e.expr.raw())
+            gets.push((targets.len(), words.of(x)?))
+            targets.push(x)
+        }
+        reads.push((text, leaves_out_nulls(cx, a.aggfnoid)?, filter, gets))
+    }
+    if reads.is_empty() { return out }
+    let .Some(row) = first(cx, built(base, have, kept, targets)?, source)? else { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "the row was there and is not any more") }
+    for (text, strict, filter, gets) in reads {
+        let null = false
+        for (at, _) in gets { if row[at] is .None { null = true } }
+        let facts = facts_of(row, gets)
+        let filtered = match filter { .Some(f) => match row[f] { .Some(x) => x != "t", .None => true }, .None => false }
+        out.push(if filtered { Finding { condition: text.clone(), verdict: .Ignored, because: "its FILTER is not true for the row" } }
+            else if strict && null { Finding { condition: text.clone(), verdict: .Ignored, because: "it leaves out NULLs, and $facts" } }
+            else { Finding { condition: text.clone(), verdict: .Kept, because: facts } })
+    }
+    out
+}
+/// A strict transition function is not called for a NULL. Some of Postgres's own are not strict and leave NULLs out themselves.
+fn leaves_out_nulls(cx: aorta.Context, f: pgsys.Oid) -> bool needs { pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let row = pgsys.SearchSysCache1(aggfnoid(), pgsys.ObjectIdGetDatum(f))?
+    if row.is_null() { return false }
+    let step = std.ffi.MutPtr.from_raw<pgsys.FormData_pg_aggregate>(pgsys.GETSTRUCT(row)?.raw()).read().aggtransfn
+    pgsys.ReleaseSysCache(row)?
+    if pgsys.func_strict(step)? { return true }
+    if f.v >= 16384 { return false }
+    let name = aorta.c_text(pgsys.get_func_name(f)?.raw())
+    name == "sum" || name == "avg" || name == "string_agg" || name.starts_with("var") || name.starts_with("stddev")
+}
+/// C has an enum here and an `int` there, and from 19 on that enum is signed.
+@pg.only(max: 18)
+fn aggfnoid() -> i32 { pgsys.AGGFNOID.to_i32() }
+@pg.only(min: 19)
+fn aggfnoid() -> i32 { pgsys.AGGFNOID }
+const AGGREGATES_THEMSELVES: i32 = 9      // PVC_INCLUDE_AGGREGATES | PVC_RECURSE_WINDOWFUNCS
+
+fn facts_of(row: Vec<Option<str>>, vars: Vec<(u64, str)>) -> str {
+    let is: Vec<str> = []
+    for (t, name) in vars { is.push(match row[t] { .Some(x) => "$name is $x", .None => "$name is NULL" }) }
+    std.text.join(is, ", ")
+}
+
+/// The whole query, with only these conditions in HAVING. Its rows are the groups for which they hold.
+fn with_groups(q: std.ffi.MutPtr<pgsys.Query>, keys: [std.ffi.MutPtr<pgsys.Node>], conditions: [std.ffi.MutPtr<pgsys.Node>], targets: [std.ffi.MutPtr<pgsys.Node>]) -> std.ffi.MutPtr<pgsys.Query> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let new = copy(q)?
+    let list: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for k in keys {
+        let e: std.ffi.MutPtr<pgsys.TargetEntry> = std.ffi.MutPtr.from_raw(copy(k)?.raw())
+        pgsys.TargetEntry.resno(e).write((list.len() + 1).to_i16())
+        pgsys.TargetEntry.resjunk(e).write(false)
+        list.push(std.ffi.MutPtr.from_raw(e.raw()))
+    }
+    for t in targets { list.push(std.ffi.MutPtr.from_raw(pgsys.makeTargetEntry(std.ffi.MutPtr.from_raw(copy(t)?.raw()), (list.len() + 1).to_i16(), std.ffi.MutPtr.null(), false)?.raw())) }
+    let all: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+    for h in conditions { all.push(copy(h)?) }
+    pgsys.Query.targetList(new).write(listed(list)?)
+    pgsys.Query.havingQual(new).write(std.ffi.MutPtr.from_raw(pgsys.make_ands_explicit(listed(all)?)?.raw()))
+    pgsys.Query.sortClause(new).write(std.ffi.MutPtr.null())
+    pgsys.Query.distinctClause(new).write(std.ffi.MutPtr.null())
+    no_windows(new)
+    new
+}
+fn no_windows(q: std.ffi.MutPtr<pgsys.Query>) needs { pgsys.Raw } {
+    pgsys.Query.hasWindowFuncs(q).write(false)
+    pgsys.Query.windowClause(q).write(std.ffi.MutPtr.null())
+}
+/// From 18 on, what is grouped by is a column of a table of its own. In words it is what it stands for.
+@pg.only(max: 17)
+fn flat(q: std.ffi.MutPtr<pgsys.Query>, n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } { n }
+@pg.only(min: 18)
+fn flat(q: std.ffi.MutPtr<pgsys.Query>, n: std.ffi.MutPtr<pgsys.Node>) -> std.ffi.MutPtr<pgsys.Node> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    if q.read().hasGroupRTE { pgsys.flatten_group_exprs(std.ffi.MutPtr.null(), q, copy(n)?)? } else { n }
+}
+
+// ---- EXPLAIN (WHYNOT 'o.id = 42') select ..
+
+/// Takes our option out before Postgres refuses it. What it asks goes along in `utilityStmt` of the query, which a SELECT does not use,
+/// and which nobody looks at before `Answer`: so there is nothing to forget after an error, and an EXPLAIN within another is no problem.
+pub layer Ask: pgapi.ProcessUtility_hook needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw } {
+    fn call(move h: pgapi.ProcessUtility) -> pgapi.Chained fails { aorta.Error } {
+        let given: std.ffi.MutPtr<pgsys.PlannedStmt> = std.ffi.MutPtr.from_raw(h.pstmt.raw().raw())
+        if asked(given)? is .Some(which) {
+            // The tree can be one that Postgres keeps, so a copy is changed.
+            let plan = copy(given)?
+            let e: std.ffi.MutPtr<pgsys.ExplainStmt> = std.ffi.MutPtr.from_raw(plan.read().utilityStmt.raw())
+            let others: Vec<std.ffi.MutPtr<pgsys.Node>> = []
+            for o in items(e.read().options)? { if !is_ours(o) { others.push(o) } }
+            pgsys.ExplainStmt.options(e).write(listed(others)?)
+            let query: std.ffi.MutPtr<pgsys.Query> = std.ffi.MutPtr.from_raw(e.read().query.raw())
+            if query.read().commandType != pgsys.CMD_SELECT { fail unsupported("anything but a SELECT") }
+            let raw = explained(std.ffi.MutPtr.from_raw(h.queryString.raw().raw()), plan.read().stmt_location)?
+            pgsys.Query.utilityStmt(query).write(std.ffi.MutPtr.from_raw(listed([std.ffi.MutPtr.from_raw(which.raw()), std.ffi.MutPtr.from_raw(raw.raw())])?.raw()))
+            h.pstmt = pgapi.PlannedStmt.lent(aorta.here(), plan)
+        }
+        h.prev()?
+    }
+}
+fn is_ours(option: std.ffi.MutPtr<pgsys.Node>) -> bool needs { pgsys.Raw } { aorta.c_text(std.ffi.MutPtr.from_raw<pgsys.DefElem>(option.raw()).read().defname.raw()) == "whynot" }
+/// The value of our option.
+fn asked(plan: std.ffi.MutPtr<pgsys.PlannedStmt>) -> Option<std.ffi.MutPtr<pgsys.String>> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let node = plan.read().utilityStmt
+    if node.is_null() || node.read().r#type != pgsys.T_ExplainStmt { return .None }
+    for o in items(std.ffi.MutPtr.from_raw<pgsys.ExplainStmt>(node.raw()).read().options)? {
+        if !is_ours(o) { continue }
+        let value = std.ffi.MutPtr.from_raw<pgsys.DefElem>(o.raw()).read().arg
+        if value.is_null() || value.read().r#type != pgsys.T_String {
+            fail aorta.Error { state: pgsys.ERRCODE_SYNTAX_ERROR, message: "WHYNOT needs a condition that says which row", hint: "Write it as a text, such as EXPLAIN (WHYNOT 'id = 42') SELECT .." }
+        }
+        return .Some(std.ffi.MutPtr.from_raw(value.raw()))
+    }
+    .None
+}
+/// The query that is explained, as Postgres first read it: the names in our condition are looked up in that.
+fn explained(source: std.ffi.MutPtr<u8>, location: i32) -> std.ffi.MutPtr<pgsys.RawStmt> needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
+    let all = items(pgsys.pg_parse_query(source)?)?
+    for a in all {
+        let one: std.ffi.MutPtr<pgsys.RawStmt> = std.ffi.MutPtr.from_raw(a.raw())
+        let r = one.read()
+        if (all.len() > 1 && r.stmt_location != location) || r.stmt.read().r#type != pgsys.T_ExplainStmt { continue }
+        pgsys.RawStmt.stmt(one).write(std.ffi.MutPtr.from_raw<pgsys.ExplainStmt>(r.stmt.raw()).read().query)
+        only_select(one)?
+        return one
+    }
+    fail unsupported("an EXPLAIN that is not in the text of the statement")
+}
+
+/// Puts the answer below the plan.
+pub layer Answer: pgapi.ExplainOneQuery_hook needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } {
+    fn call(move h: pgapi.ExplainOneQuery) -> pgapi.Chained fails { aorta.Error } {
+        let query: std.ffi.MutPtr<pgsys.Query> = std.ffi.MutPtr.from_raw(h.query.raw().raw())
+        let es: std.ffi.MutPtr<pgsys.ExplainState> = std.ffi.MutPtr.from_raw(h.es.raw().raw())
+        let source: std.ffi.MutPtr<u8> = match h.queryString { .Some(s) => std.ffi.MutPtr.from_raw(s.raw().raw()), .None => std.ffi.MutPtr.null() }
+        let note = query.read().utilityStmt
+        if query.read().commandType != pgsys.CMD_SELECT || note.is_null() { return explain_as_usual(move h)? }
+        pgsys.Query.utilityStmt(query).write(std.ffi.MutPtr.null())
+        let done = explain_as_usual(move h)?
+        let parts = items(std.ffi.MutPtr.from_raw(note.raw()))?
+        let which = aorta.c_text(std.ffi.MutPtr.from_raw<pgsys.String>(parts[0].raw()).read().sval.raw())
+        let cx = aorta.here().cx()
+        tell(cx, es, which, explain(cx, std.ffi.MutPtr.from_raw(parts[1].raw()), source, which)?)?
+        done
+    }
+}
+
+fn Verdict.word(v: Verdict) -> str { match v { .Found => "found", .Absent => "absent", .Kept => "kept", .Lost => "lost", .Ignored => "ignored", .Unknown => "unknown" } }
+
+fn tell(cx: aorta.Context, es: std.ffi.MutPtr<pgsys.ExplainState>, which: view str, found: Vec<Finding>) needs { pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    if es.read().format == pgsys.EXPLAIN_FORMAT_TEXT {
+        let text = "Why Not: $which\n"
+        for f in found {
+            text.push("  ${f.verdict.word()}: ${f.condition}\n")
+            if f.because != "" { text.push("    ${f.because}\n") }
+        }
+        pgsys.appendStringInfoString(es.read().str, c(cx, text)?)?
+        return
+    }
+    // Beside the plan, in the list that EXPLAIN gives.
+    pgsys.ExplainOpenGroup(c(cx, "Why Not")?, std.ffi.MutPtr.null(), true, es)?
+    pgsys.ExplainPropertyText(c(cx, "Why Not")?, c(cx, which)?, es)?
+    pgsys.ExplainOpenGroup(c(cx, "Steps")?, c(cx, "Steps")?, false, es)?
+    for f in found {
+        pgsys.ExplainOpenGroup(c(cx, "Step")?, std.ffi.MutPtr.null(), true, es)?
+        pgsys.ExplainPropertyText(c(cx, "Condition")?, c(cx, f.condition)?, es)?
+        pgsys.ExplainPropertyText(c(cx, "Verdict")?, c(cx, f.verdict.word())?, es)?
+        pgsys.ExplainPropertyText(c(cx, "Because")?, c(cx, f.because)?, es)?
+        pgsys.ExplainCloseGroup(c(cx, "Step")?, std.ffi.MutPtr.null(), true, es)?
+    }
+    pgsys.ExplainCloseGroup(c(cx, "Steps")?, c(cx, "Steps")?, false, es)?
+    pgsys.ExplainCloseGroup(c(cx, "Why Not")?, std.ffi.MutPtr.null(), true, es)?
+}
+fn c(cx: aorta.Context, s: view str) -> std.ffi.MutPtr<u8> needs { pgsys.Raw, aorta.Mem } fails { aorta.Error } { cx.c_string(s)?.raw() }
+
+@pg.only(min: 17)
+fn explain_as_usual(move h: pgapi.ExplainOneQuery) -> pgapi.Chained needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } { h.prev()? }
+/// Before 17 whoever has this hook does all that Postgres does without it, for every EXPLAIN. This is `ExplainOneQuery` of explain.c.
+@pg.only(max: 16)
+fn explain_as_usual(move h: pgapi.ExplainOneQuery) -> pgapi.Chained needs { pgapi.Chain, pgapi.Transaction, pgapi.Backend, pgsys.Raw, aorta.Mem } fails { aorta.Error } {
+    let (query, options, es): (u64, i32, u64) = (h.query.raw().raw(), h.cursorOptions, h.es.raw().raw())
+    let into: u64 = match h.into { .Some(x) => x.raw().raw(), .None => 0 }
+    let source: u64 = match h.queryString { .Some(x) => x.raw().raw(), .None => 0 }
+    let params: u64 = match h.params { .Some(x) => x.raw().raw(), .None => 0 }
+    let env: u64 = match h.queryEnv { .Some(x) => x.raw().raw(), .None => 0 }
+    if h.prev()? is .Some(done) { return done }
+    let cx = aorta.here().cx()
+    let state: std.ffi.MutPtr<pgsys.ExplainState> = std.ffi.MutPtr.from_raw(es)
+    let before = cx.place(pgsys.Globals.pgBufferUsage().read())?
+    let start = pgapi.Backend.GetCurrentTimestamp()
+    let plan = pgsys.pg_plan_query(std.ffi.MutPtr.from_raw(query), std.ffi.MutPtr.from_raw(source), options, std.ffi.MutPtr.from_raw(params))?
+    let took = cx.place(as_instr((pgapi.Backend.GetCurrentTimestamp() - start) * 1000))?
+    let used: std.ffi.MutPtr<pgsys.BufferUsage> = cx.zeroed()?
+    pgsys.BufferUsageAccumDiff(used, pgsys.Globals.pgBufferUsage(), before)?
+    pgsys.ExplainOnePlan(plan, std.ffi.MutPtr.from_raw(into), state, std.ffi.MutPtr.from_raw(source), std.ffi.MutPtr.from_raw(params), std.ffi.MutPtr.from_raw(env), took, if state.read().buffers { used } else { std.ffi.MutPtr.null() })?
+    pgapi.Chained.by_hand()
+}
+@pg.only(max: 15)
+fn as_instr(ns: i64) -> pgsys.timespec { pgsys.timespec { tv_sec: ns / 1000000000, tv_nsec: ns % 1000000000 } }
+@pg.only(min: 16, max: 16)
+fn as_instr(ns: i64) -> pgsys.instr_time { pgsys.instr_time { ticks: ns } }
 
 // ---- the query
 
@@ -159,9 +456,12 @@ fn the_select(source: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<pgsys.RawStmt> needs
     let all = pgsys.pg_parse_query(source)?
     if all.is_null() || all.read().length != 1 { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
     let one: std.ffi.MutPtr<pgsys.RawStmt> = std.ffi.MutPtr.from_raw(pgsys.list_nth(all, 0)?.raw())
+    only_select(one)?
+    one
+}
+fn only_select(one: std.ffi.MutPtr<pgsys.RawStmt>) needs { pgsys.Raw } fails { aorta.Error } {
     if one.read().stmt.read().r#type != pgsys.T_SelectStmt { fail aorta.Error.new(pgsys.ERRCODE_SYNTAX_ERROR, "this must be one SELECT") }
     if std.ffi.MutPtr.from_raw<pgsys.SelectStmt>(one.read().stmt.raw()).read().op != pgsys.SETOP_NONE { fail unsupported("UNION, INTERSECT and EXCEPT") }
-    one
 }
 
 /// Postgres writes into the tree that it analyzes, so it gets a copy.
@@ -177,7 +477,6 @@ fn copy<T>(x: std.ffi.MutPtr<T>) -> std.ffi.MutPtr<T> needs { pgapi.Transaction,
 fn refuse(q: std.ffi.MutPtr<pgsys.Query>) needs { pgapi.Transaction, pgsys.Raw } fails { aorta.Error } {
     let r = q.read()
     if r.commandType != pgsys.CMD_SELECT || !r.utilityStmt.is_null() || r.hasModifyingCTE { fail unsupported("a query that writes") }
-    if r.hasAggs || !r.groupClause.is_null() || !r.groupingSets.is_null() || !r.havingQual.is_null() { fail unsupported("GROUP BY and aggregates") }
     if !r.limitCount.is_null() || !r.limitOffset.is_null() { fail unsupported("LIMIT and OFFSET") }
     if r.hasDistinctOn { fail unsupported("DISTINCT ON") }
     if r.hasTargetSRFs { fail unsupported("a function that returns a set, in the select list") }
@@ -293,6 +592,11 @@ fn built(base: std.ffi.MutPtr<pgsys.Query>, have: [i32], conditions: [std.ffi.Mu
     pgsys.Query.targetList(q).write(listed(list)?)
     pgsys.Query.sortClause(q).write(std.ffi.MutPtr.null())
     pgsys.Query.distinctClause(q).write(std.ffi.MutPtr.null())
+    no_windows(q)
+    pgsys.Query.hasAggs(q).write(false)
+    pgsys.Query.groupClause(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.groupingSets(q).write(std.ffi.MutPtr.null())
+    pgsys.Query.havingQual(q).write(std.ffi.MutPtr.null())
     q
 }
 fn pruned(n: std.ffi.MutPtr<pgsys.Node>, q: std.ffi.MutPtr<pgsys.Query>, have: [i32]) -> Option<std.ffi.MutPtr<pgsys.Node>> needs { pgsys.Raw } fails { aorta.Error } {
@@ -498,11 +802,114 @@ fn told(which: view str) -> str needs { aorta.testing.Server } fails { aorta.Err
 }
 @pg.test pub fn what_it_refuses() needs { aorta.testing.Server } fails { aorta.Error } {
     shop()?
-    for q in ["select id from orders limit 1", "select count(*) from orders", "select id from orders union select 1", "select id from orders where random() < 2", "select o.id from orders o full join (select 42 as x) r on r.x = o.id", "select id from orders for update"] {
+    for q in ["select id from orders limit 1", "select id from orders union select 1", "select id from orders where random() < 2", "select o.id from orders o full join (select 42 as x) r on r.x = o.id", "select id from orders for update"] {
         assert aorta.testing.Server.error("select * from whynot.row('$q', 'id = 42')")?.sqlstate() == "0A000"
     }
     for q in ["delete from orders", "select 1; select 2", ""] {
         assert aorta.testing.Server.error("select * from whynot.row('$q', 'id = 42')")?.sqlstate() == "42601"
     }
     assert aorta.testing.Server.error("select * from whynot.row('select id from orders', 'true')")?.sqlstate() == "22023"
+}
+
+fn lines(move sql: str) -> str needs { aorta.testing.Server } fails { aorta.Error } {
+    let all: Vec<str> = []
+    for r in aorta.testing.Server.rows(sql)? { all.push("${r[0]}") }
+    std.text.join(all, "\n")
+}
+@pg.test(conf: "session_preload_libraries=whynot") pub fn explain_tells() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    let q = "select o.id from orders o join customers c on c.id = o.customer_id where c.region = 'EU'"
+    let got = lines("explain (costs off, whynot 'o.id = 43') $q")?
+    assert got.contains("Seq Scan on orders o")
+    assert got.ends_with("Why Not: o.id = 43\n  found: o.id = 43\n  kept: c.id = o.customer_id\n    c.id is 8, o.customer_id is 8\n  lost: c.region = 'EU'::text\n    c.region is US")
+    // As one of several statements, with ANALYZE, and next to a query that has a rule of its own to be rewritten.
+    assert lines("explain (analyze, whynot 'o.id = 43') $q")?.contains("lost: c.region")
+    aorta.testing.Server.run("create view eu as select * from customers where region = 'EU'")?
+    assert lines("explain (whynot 'o.id = 43') select o.id from orders o join eu on eu.id = o.customer_id")?.contains("lost: eu.id = o.customer_id")
+    // Every format is still valid, and the plan is where it was.
+    let json = lines("explain (format json, whynot 'o.id = 43') $q")?
+    assert aorta.testing.Server.value("select concat_ws(' ', j->0->'Plan' is not null, j->1->>'Why Not', j->1->'Steps'->2->>'Verdict', j->1->'Steps'->2->>'Because') from (select $$j$$$json$$j$$::jsonb) x(j)")? == "t o.id = 43 lost c.region is US"
+    assert lines("explain (format yaml, whynot 'o.id = 43') $q")?.contains("Verdict: \"lost\"")
+    assert lines("explain (format xml, whynot 'o.id = 43') $q")?.contains("<Verdict>lost</Verdict>")
+}
+/// The hooks are there for every EXPLAIN of the session.
+@pg.test(conf: "session_preload_libraries=whynot") pub fn other_explains_are_as_before() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    let plain = lines("explain (analyze, buffers) select * from orders where id = 42")?
+    assert plain.contains("Planning Time: ") && plain.contains("Execution Time: ") && !plain.contains("Why Not")
+    assert lines("explain (analyze, buffers, format json) select * from pg_class c join pg_index i on i.indrelid = c.oid")?.contains("\"Planning\": {")
+    assert !lines("explain select * from orders")?.contains("Planning Time")
+    assert lines("explain (costs off) insert into orders values (50, 1)")? == "Insert on orders\n  ->  Result"
+    assert lines("explain (costs off) create table x as select 1")? == "Result"
+    aorta.testing.Server.run("prepare p(int) as select * from orders where id = $$1")?
+    assert lines("explain (costs off) execute p(42)")?.contains("orders")
+    assert aorta.testing.Server.error("explain (whybot 'x') select 1")?.message.contains("unrecognized EXPLAIN option")
+}
+@pg.test(conf: "session_preload_libraries=whynot") pub fn explain_refuses() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    aorta.testing.Server.run("prepare p(int) as select * from orders where id = $$1")?
+    for q in ["execute p(42)", "delete from orders", "create table x as select * from orders", "select * from orders limit 1", "select 1 union select 2"] {
+        assert aorta.testing.Server.error("explain (whynot 'id = 42') $q")?.sqlstate() == "0A000"
+    }
+    assert aorta.testing.Server.error("explain (whynot) select * from orders")?.sqlstate() == "42601"
+    assert aorta.testing.Server.error("explain (whynot 'nope = 42') select * from orders")?.sqlstate() == "42703"
+    // After all of these errors it still answers.
+    assert lines("explain (whynot 'id = 1') select * from orders")?.ends_with("absent: orders.id = 1\n    there is no such row")
+}
+/// PL/pgSQL keeps the tree of the statement, so it must be the same at the second call.
+@pg.test(conf: "session_preload_libraries=whynot") pub fn a_kept_tree_is_not_changed() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    aorta.testing.Server.run("create function f() returns setof text language plpgsql as $$$$ begin return query explain (costs off, whynot 'id = 42') select id from orders where id > 42; end $$$$")?
+    let once = lines("select * from f()")?
+    assert once.contains("lost: orders.id > 42") && lines("select * from f()")? == once
+}
+
+/// The same for groups: the row is in the result if it is in a group that is.
+@pg.test pub fn it_agrees_about_groups() needs { aorta.testing.Server } fails { aorta.Error } {
+    tables_to_ask()?
+    for q in [
+        "from o",
+        "from o having count(*) > 100",
+        "from o where n > 2 group by c_id",
+        "from o where n > 2 group by c_id having count(*) > 2",
+        "from o group by c_id, n having count(*) > 1 and sum(n) > 4",
+        "from o group by c_id having c_id > 3",
+        "from o group by c_id having sum(n) > 20 or c_id is null",
+        "from o group by c_id % 2 having c_id % 2 = 1",
+        "from o join c on c.id = o.c_id where o.n > 1 group by c.region having count(distinct o.id) > 5",
+        "from o join c on c.id = o.c_id left join r on r.o_id = o.id group by c.region, r.status having min(o.n) = 1 and max(r.id) > 30",
+        "from o left join r on r.o_id = o.id group by r.status having r.status <> 'done'",
+        "from o join eu on eu.id = o.c_id group by eu.boss having count(*) > 1",
+        "from o group by rollup (c_id, n) having count(*) between 2 and 5",
+        "from o group by grouping sets ((c_id), (n)) having count(*) > 9",
+        "from o group by o.id having n > 2",
+        "from o group by c_id having exists (select from r where r.id = o.c_id) and bool_or(n is null)",
+    ] {
+        let got = aorta.testing.Server.rows("""
+            select count(*), string_agg(id::text, ' ' order by id) filter (where there <> lost is not true) from (
+              select o.id, o.id in (select unnest(array_agg(o.id)) $q) as there,
+                (select bool_or(verdict in ('lost', 'absent')) from whynot.row($$q$$select count(*) $q$$q$$, 'o.id = ' || o.id)) as lost
+              from o) x
+            """)?
+        if got[0][1] != "NULL" { fail aorta.Error.new(pgsys.ERRCODE_INTERNAL_ERROR, "$q: wrong for ${got[0][1]}") }
+        assert got[0][0] == "60"
+    }
+}
+@pg.test pub fn it_says_what_aggregates_do() needs { aorta.testing.Server } fails { aorta.Error } {
+    aorta.testing.Server.run("create table sale (id int, shop text, amount numeric, paid bool); insert into sale values (1, 'A', 10, true), (2, 'A', null, false), (3, 'B', 5, true), (4, 'C', 1, true)")?
+    let ask = "select string_agg(verdict || ': ' || condition || ': ' || because, E'\\n' order by step) from whynot.row($$$$ select shop, count(*), sum(amount), count(*) filter (where paid), array_agg(amount) from sale where id < 4 group by shop having count(*) > 1 $$$$, 'id = "
+    assert aorta.testing.Server.value("${ask}2')")? == "found: sale.id = 2: \nkept: sale.id < 4: sale.id is 2\nkept: GROUP BY sale.shop: sale.shop is A\nkept: HAVING count(*) > 1: count(*) is 2\nkept: count(*): \nignored: sum(sale.amount): it leaves out NULLs, and sale.amount is NULL\nignored: count(*) FILTER (WHERE sale.paid): its FILTER is not true for the row\nkept: array_agg(sale.amount): sale.amount is NULL"
+    assert aorta.testing.Server.value("${ask}3')")?.contains("lost: HAVING count(*) > 1: count(*) is 1")
+    assert aorta.testing.Server.value("${ask}4')")? == "found: sale.id = 4: \nlost: sale.id < 4: sale.id is 4\nunknown: GROUP BY sale.shop: the row does not get as far as this, so no group and no aggregate has it"
+}
+@pg.test pub fn windows_lose_nothing() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert aorta.testing.Server.value("select string_agg(verdict::text, ' ') from whynot.row('select rank() over (partition by customer_id order by id) from orders where id > 42 order by 1', 'id = 43')")? == "found kept"
+}
+/// Without the setting, LOAD is enough.
+@pg.test pub fn load_is_enough() needs { aorta.testing.Server } fails { aorta.Error } {
+    shop()?
+    assert aorta.testing.Server.value("show session_preload_libraries")? == ""
+    aorta.testing.Server.run("load 'whynot'")?
+    assert lines("explain (whynot 'id = 1') select * from orders")?.contains("absent: orders.id = 1")
 }
